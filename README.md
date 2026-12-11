@@ -18,8 +18,12 @@
 </p>
 
 <p align="center">
-  <strong>Two licences:</strong> the app in this repository (UI, voice, build scripts) is <a href="LICENSE">AGPL-3.0</a>.<br>
-  The <a href="https://github.com/ThinkOffApp/TensorFold/tree/android-0.4.0">TensorFold engine</a> that runs the model is Apache 2.0 and lives in its own repository. <a href="#licences">Details</a>
+  <strong>Three licences:</strong> the app in this repository (UI, voice, build scripts) is <a href="LICENSE">AGPL-3.0</a>.<br>
+  The <a href="https://github.com/ThinkOffApp/TensorFold/tree/android-0.4.0">TensorFold engine</a> that runs the model is Apache 2.0 and lives in its own repository; its NPU kernels are MIT. <a href="#licences">Details</a>
+</p>
+
+<p align="center">
+  Looking for the iPhone app? See <a href="https://github.com/ThinkOffApp/tensorfold-iphone">ThinkOffApp/tensorfold-iphone</a>.
 </p>
 
 ---
@@ -29,6 +33,21 @@
 > has been tried yet. The app runs the model on the phone's GPU through Vulkan (no CPU path). The numbers below
 > use the engine's speed settings (4-bit dense weights and two tokens per pass); see [Measured Numbers](#measured-numbers).
 > Version 0.4.0 adds **Fast mode**, which reads the prompt on the phone's NPU (Snapdragon Hexagon) instead of the GPU.
+
+<p align="center">
+  <img src="docs/img/android-0.4.0.png" alt="TensorFold for Android 0.4.0 on a Galaxy Z Fold8: the model wrote a fireworks animation, shown live next to its code. Fast mode, best runs: Fold8 22.5 tok/s prompt reading and 15.1 tok/s writing; S26 Ultra 19.6 and 13.6 tok/s. Exact mode: Fold8 8.9 and 10.5, S26 Ultra 9.4 and 11.3 tok/s." width="100%">
+</p>
+
+**Download:** [LocalFrontier-0.4.0.apk](https://github.com/ThinkOffApp/tensorfold-android/releases/tag/v0.4.0) (release v0.4.0).
+
+### Quick Start
+
+1. **Check the phone:** 12 GB of RAM or more, about 49 GB of free storage, Vulkan 1.2 (tested on a Galaxy Z Fold8 and a
+   Galaxy S26 Ultra).
+2. **Install the APK** from the release. It shows up on the phone as **LocalFrontier** (powered by TensorFold).
+3. **Tap Download Model** in the app (about 47 GB, Wi-Fi only by default; it resumes after a pause).
+4. **Optional:** turn on **Fast mode** in Settings. On Snapdragon phones with the newest Hexagon NPU (v81) it reads
+   prompts on the NPU; elsewhere it reads them on the GPU.
 
 ## Demo Video
 
@@ -61,6 +80,13 @@ No server and no cloud calls: the 35B language model, speech recognition and spo
 - **On-device voice (`SpeechLoop`, `SpeechText`):** Android's own on-device speech recogniser and text-to-speech, with
   no network fallback. Listening is off while the model writes and speaks, so it does not hear its own reply.
 - **Chat UI (`ChatActivity`):** streaming text, Stop, New chat, conversation settings.
+- **Live Canvas (`ChatActivity`):** turn on **Canvas** and the HTML page the model writes runs in a view beside the
+  chat, as in the picture above (JavaScript on, no file access).
+- **Code formatting (`RichText`):** code blocks in replies get syntax colours (HTML, CSS, JavaScript and other C-like
+  code) in a monospace panel; inline code and bold show as formatting.
+- **On-device tools (`AgentTools`):** the model can set a timer or an alarm, add a calendar event, write a text
+  message, and save or search notes. Each action opens in the phone's own app for you to confirm; notes stay on the
+  phone.
 
 ---
 
@@ -96,29 +122,24 @@ Ultra; long-prompt reading 8.9 and 9.4 tok/s. Fast mode reads long prompts about
 On the Fold8 the NPU path matched the GPU on 64 of 64 teacher-forced tokens (KL 0.0022). Both native libraries are
 linked for 16 KB memory pages.
 
-### Exact mode on both phones (9 December 2026)
+### 0.4.0 Exact mode on both phones (10 December 2026)
 
-![Measured decode speed on the Galaxy Z Fold8 and Galaxy S26 Ultra](docs/img/android-metrics.png)
+Exact mode is the default: 4-bit cached experts, everything on the GPU, expert cache 4608 MB. One fresh process per
+prompt, phone at thermal status 0 before each run, Power Saving off. Measured on the engine commits just before the release, whose Exact path is the
+same as in 0.4.0.
 
-Measured on 9 December 2026 on a **Samsung Galaxy Z Fold8** (SM-F976B) and a **Samsung Galaxy S26 Ultra** (SM-S948B),
-both 12 GB RAM, Adreno 840, Vulkan 1.4.295. Same settings on both phones:
+| Prompt | Fold8: reading | Fold8: writing | S26 Ultra: reading | S26 Ultra: writing |
+| --- | ---: | ---: | ---: | ---: |
+| Story (lighthouse) | 8.02 tok/s | **9.02 tok/s** | 7.51 tok/s | **11.26 tok/s** |
+| Short fact (Finland) | 10.20 tok/s | **10.30 tok/s** | 5.06 tok/s | **6.68 tok/s** |
+| Finnish (sauna) | 10.09 tok/s | **8.73 tok/s** | 8.21 tok/s | **10.21 tok/s** |
+| List (Norway, 10 items) | 7.77 tok/s | **10.54 tok/s** | 5.57 tok/s | **8.69 tok/s** |
+| Arithmetic (train) | 8.84 tok/s | **10.37 tok/s** | 6.95 tok/s | **7.60 tok/s** |
+| Code (palindrome) | 9.60 tok/s | **7.75 tok/s** | 5.94 tok/s | **9.70 tok/s** |
+| Long prompt (551 tokens in) | 8.87 tok/s (mean of 2) | 5.32 tok/s (mean of 2) | 9.36 tok/s | 7.80 tok/s |
 
-- Engine commit `0bc0d73d6`, model `Qwen4-35B-A3B-NVFP4`
-- Expert cache 4608 MB
-- Dense weights 4-bit (group 64), lm_head 4-bit, draft head on (two tokens per pass)
-- Power Saving off, screen awake
-- A fresh process per prompt (cold cache), phone cooled to 33.3 to 35.0 °C (SKIN sensor, thermal status 0) before each run
-
-| Prompt | Tokens out | Draft accepted | Cache hits | Fold8 decode | S26 Ultra decode | Fold8 SKIN start → end (status) | S26 Ultra SKIN start → end (status) |
-| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
-| Story (lighthouse) | 135 | 46/89 | 91.3% | **10.89 tok/s** | **8.99 tok/s** | 33.6 → 37.4 °C (0) | 33.9 → 35.6 °C (0) |
-| Short fact (Finland) | 9 | 4/5 | 78.3% | **11.24 tok/s** | **9.51 tok/s** | 35.0 → 37.9 °C (0) | 33.7 → 36.4 °C (0) |
-| Finnish (sauna) | 219 | 64/155 | 92.8% | **7.56 tok/s** | **9.20 tok/s** | 35.0 → 38.6 °C (1) | 33.5 → 36.7 °C (0) |
-| List (Norway, 10 items) | 256 | 109/146 | 89.7% | **8.23 tok/s** | **10.74 tok/s** | 34.2 → 41.7 °C (2) | 33.5 → 37.7 °C (0) |
-| Arithmetic (train) | 44 | 20/24 | 84.2% | **11.54 tok/s** | **10.17 tok/s** | 34.1 → 35.7 °C (0) | 33.3 → 35.8 °C (0) |
-| Code (palindrome) | 256 | 119/135 | 84.7% | **10.45 tok/s** | **8.80 tok/s** | 33.8 → 40.5 °C (1) | 33.7 → 37.3 °C (0) |
-
-Start-up (model load) took 7.2 to 12.4 s on the Fold8 and 5.7 to 6.0 s on the S26 Ultra.
+Both phones: 12 GB RAM, Adreno 840, Vulkan 1.4.295 (Fold8 SM-F976B, S26 Ultra SM-S948B). Short prompts are read at
+5 to 12 tok/s on both modes; Fast mode's NPU takes prompts of 64 tokens or more.
 
 **Quality of the 4-bit weights.** 192 teacher-forced tokens on the phone's GPU, compared with an 8-bit CPU reference:
 
@@ -126,7 +147,7 @@ Start-up (model load) took 7.2 to 12.4 s on the Fold8 and 5.7 to 6.0 s on the S2
 | --- | ---: |
 | 8-bit (`TF_VK_Q4=0`) | 188/192 (97.9%) |
 | 4-bit body, 8-bit lm_head (`TF_VK_Q4_LM=0`) | 167/192 (87.0%) |
-| 4-bit body and lm_head (default, used in the table) | 165/192 (85.9%) |
+| 4-bit body and lm_head (default, used in the tables) | 165/192 (85.9%) |
 
 The 4-bit weights are a speed setting: answers can differ from the 8-bit path. Set `TF_VK_Q4=0` for 8-bit.
 
@@ -138,6 +159,8 @@ The 4-bit weights are a speed setting: answers can differ from the 8-bit path. S
 | --- | --- |
 | `app/src/main/java/com/thinkoff/tensorfold/ChatActivity.java` | Chat screen, streaming text, Stop, New chat, settings |
 | `app/src/main/java/com/thinkoff/tensorfold/EngineBridge.java` | Java side of the engine bridge |
+| `app/src/main/java/com/thinkoff/tensorfold/AgentTools.java` | On-device tools: timer, alarm, calendar event, text message, notes |
+| `app/src/main/java/com/thinkoff/tensorfold/RichText.java` | Reply formatting: syntax-coloured code blocks, inline code, bold |
 | `app/src/main/java/com/thinkoff/tensorfold/ModelDownloader.java`, `DownloadService.java` | In-app model download: pinned revision, SHA-256 per file, resume, retries, Wi-Fi only by default, foreground service |
 | `app/src/main/java/com/thinkoff/tensorfold/DraftHeadBuilder.java` | Builds the draft head file on the phone after the download (port of the engine's `requant_mtp_nvfp4.py`, byte-identical output) |
 | `app/src/main/assets/qwen4.manifest.json` | The model files, sizes and SHA-256 sums the app downloads |
@@ -165,8 +188,9 @@ git clone -b android-0.4.0 https://github.com/ThinkOffApp/TensorFold ../TensorFo
 git -C ../TensorFold checkout e0150fd557c4902a767e429ef53cc2d96cf357ea   # the commit in engine-pin.json
 export TENSORFOLD_ENGINE_DIR=$PWD/../TensorFold
 sh scripts/build-native.sh       # writes app/src/main/jniLibs/arm64-v8a/
-# optional, Fast mode on the NPU: needs the Hexagon SDK
-sh ../TensorFold/vulkan_m1/hmx/build_skel.sh
+# optional, Fast mode on the NPU: needs the Hexagon SDK and Docker (the SDK tools run in a linux/amd64
+# container image named hexagon-cc:amd64, see the engine's vulkan_m1/hmx/build_skel.sh)
+HEXAGON_SDK_ROOT=/path/to/Hexagon_SDK/6.7.0.0 sh ../TensorFold/vulkan_m1/hmx/build_skel.sh
 cp ../TensorFold/vulkan_m1/hmx/build/libhmx_prefill_skel.so app/src/main/jniLibs/arm64-v8a/
 ./gradlew assembleDebug
 ```
@@ -240,7 +264,7 @@ This fork (`Hakdoooooooooooog/tensorfold-android`, branch `fix-mali-g720`) pairs
 
 ## Licences
 
-Two different licences apply to what ends up on the phone. GitHub's sidebar only shows the one for this repository.
+Three licences apply to the code that ends up on the phone (the model has its own). GitHub's sidebar only shows the one for this repository.
 
 | Part | Licence | Where it lives |
 | --- | --- | --- |
@@ -248,7 +272,7 @@ Two different licences apply to what ends up on the phone. GitHub's sidebar only
 | **The TensorFold engine** (runs the model) | **Apache License 2.0** | [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/tree/android-0.4.0), a fork of [ashhart/TensorFold](https://github.com/ashhart/TensorFold) |
 | **The NPU kernels** (`libhmx_prefill_skel.so`, Fast mode) | MIT, adapted from [llama.cpp](https://github.com/ggml-org/llama.cpp) `ggml-hexagon`, notice kept | In the engine repository, `vulkan_m1/hmx/`. No Qualcomm SDK source is compiled in |
 | **The model** (`Qwen4-35B-A3B-NVFP4`) | Apache License 2.0, by its authors | [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), downloaded separately, never stored here |
-| **Names and logos** | Not licensed | See below |
+| **Names and logos** | Not licensed | [`TRADEMARKS.md`](TRADEMARKS.md) |
 
 The app code in this repository (everything under `app/`, `scripts/` and `tests/`, and the build files) is licensed
 under the GNU Affero General Public License, version 3 only (AGPL-3.0-only). See `LICENSE`.
@@ -261,8 +285,10 @@ Not covered by that licence:
   this repository). The engine is licensed under the Apache License 2.0 by its authors, the TensorFold contributors. We
   do not relicense it.
 - **The models.** Each model has its own licence.
-- **Names and logos.** The TensorFold name and logo belong to the TensorFold project. The image file is in the
-  repository so that the app builds. A redistributed or modified version must use its own name and artwork.
+- **Names and logos.** The LocalFrontier name and icon and the ThinkOff name and heart logo are not licensed under
+  the AGPL. The TensorFold name and logo belong to the TensorFold project. The image files are in the repository so
+  that the app builds. A redistributed or modified version must use its own name and artwork. See
+  [`TRADEMARKS.md`](TRADEMARKS.md).
 
 ### Contributions
 
