@@ -222,6 +222,22 @@ The app reads the model from its own files folder on the phone:
 
 ---
 
+## Mali-G720 Fork Notes (`v0.4.0-mali.2`)
+
+This fork (`Hakdoooooooooooog/tensorfold-android`, branch `fix-mali-g720`) pairs with [`Hakdoooooooooooog/TensorFold`](https://github.com/Hakdoooooooooooog/TensorFold/tree/fix-mali-g720) to support Arm Mali-G720 GPUs alongside Android FUSE storage.
+
+### Verified Hardware & Benchmarks
+- **Device:** POCO X7 Pro 5G (MediaTek Dimensity 8400 Ultra / `MT6899`, Mali-G720 MC7, 12 GB RAM, Android FUSE `/sdcard`)
+- **Model:** Qwen4-35B-A3B (`NVFP4`, Exact Q4 + `MTP=1`)
+- **Throughput & Footprint:** ~3.3–6.0 tok/s chunked prefill (`TF_VK_PREFILL_CHUNK=128`), ~2.6–2.7 tok/s sustained multi-turn decode, ~5.62 GB PSS, ~39.2 °C battery temperature across sustained runs
+
+### Key Additions in `v0.4.0-mali.2`
+- **Runtime SoC Auto-Detection & Presets:** Detects `Build.SOC_MODEL` / `Build.HARDWARE` in **Settings** (`Auto`, `Balanced` with `IO=8`, `Low-RAM` with `IO=4`) and defaults max reply tokens to `512`.
+- **Chunked Prefill & Cache Tuning:** Enables `TF_VK_PREFILL_CHUNK=128`, `TF_VK_PF_MAX=2`, `TF_VK_EVICT=lfu`, and `TF_VK_IO_CHUNKS=2` by default.
+- **Native Engine Compatibility:** Requires `libtensorfold_vulkan.so` built from `Hakdoooooooooooog/TensorFold` (`fix-mali-g720`, including `subgroupSize=16` shaders and `openVerifiedDirect()` Android FUSE `O_DIRECT` fallback) placed in `app/src/main/jniLibs/arm64-v8a/`.
+
+---
+
 ## Licences
 
 Two different licences apply to what ends up on the phone. GitHub's sidebar only shows the one for this repository.
