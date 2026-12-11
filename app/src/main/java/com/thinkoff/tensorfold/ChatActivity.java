@@ -44,6 +44,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class ChatActivity extends Activity {
+    private static final String ENGINE_BUILD_VERSION = "v0.4.0-mali.2";
 
     // LocalFrontier / TensorFold dark theme (matching iPhone TFTheme)
     private static final int BG = 0xFF08080C;
@@ -186,12 +187,48 @@ public final class ChatActivity extends Activity {
      * Fast mode: 2-bit experts, and the prompt is read in chunks of 128 tokens with the dense layers on the
      * Snapdragon NPU (Hexagon HMX); without that NPU the engine reads the prompt on the GPU.
      */
+    private String detectChipsetLabel() {
+        String soc = (android.os.Build.VERSION.SDK_INT >= 31 && android.os.Build.SOC_MODEL != null)
+                ? android.os.Build.SOC_MODEL.trim() : "";
+        String hw = android.os.Build.HARDWARE != null ? android.os.Build.HARDWARE.trim() : "";
+        if (!soc.isEmpty() && !hw.isEmpty() && !soc.equalsIgnoreCase(hw)) {
+            return soc + " (" + hw + ")";
+        }
+        return !soc.isEmpty() ? soc : (!hw.isEmpty() ? hw : "Unknown SoC");
+    }
+
+    private String resolveEffectivePreset() {
+        String pref = getPreferences(0).getString("perf_preset", "auto");
+        if ("balanced".equals(pref) || "low_ram".equals(pref)) {
+            return pref;
+        }
+        String sig = (detectChipsetLabel() + " " +
+                (android.os.Build.MANUFACTURER != null ? android.os.Build.MANUFACTURER : "") + " " +
+                (android.os.Build.DEVICE != null ? android.os.Build.DEVICE : "")).toLowerCase(java.util.Locale.ROOT);
+        if (sig.contains("mt6899") || sig.contains("8400") || sig.contains("g720")
+                || sig.contains("snapdragon") || sig.contains("sm8") || sig.contains("sm7")) {
+            return "balanced";
+        }
+        if (sig.contains("mali") || sig.contains("mediatek") || sig.contains("mt6") || sig.contains("mt8")) {
+            return "low_ram";
+        }
+        return "balanced";
+    }
+
     private void applyEngineEnv(boolean fastMode) {
         boolean npu = fastMode;
         try {
+            String preset = getPreferences(0).getString("perf_preset", "balanced");
+            String ioThreads = "low_ram".equals(preset) ? "4" : "8";
+            int maxTok = getPreferences(0).getInt("max_tokens", 512);
             Os.setenv("TF_VK_EXP_Q2", fastMode ? "1" : "0", true);
             Os.setenv("TF_VK_HMX_PREFILL", npu ? "1" : "0", true);
-            Os.setenv("TF_VK_PREFILL_CHUNK", npu ? "128" : "0", true);
+            Os.setenv("TF_VK_PREFILL_CHUNK", "128", true);
+            Os.setenv("TF_VK_IO_THREADS", ioThreads, true);
+            Os.setenv("TF_VK_PF_MAX", "2", true);
+            Os.setenv("TF_VK_EVICT", "lfu", true);
+            Os.setenv("TF_VK_IO_CHUNKS", "2", true);
+            Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(maxTok), true);
             // The NPU looks for its kernel library in the app's own native library folder first.
             Os.setenv("ADSP_LIBRARY_PATH", getApplicationInfo().nativeLibraryDir
                     + ";/vendor/lib/rfsa/dsp/sdk;/vendor/lib/rfsa/adsp", true);
@@ -1438,6 +1475,50 @@ public final class ChatActivity extends Activity {
         toolsBox.setPadding(0, dp(8), 0, dp(4));
         fields.addView(toolsBox);
 
+        TextView tokLabel = new TextView(this);
+        tokLabel.setText("Max reply tokens (1–1024)");
+        tokLabel.setTextColor(TEXT_SOFT);
+        tokLabel.setTextSize(13);
+        tokLabel.setPadding(0, dp(12), 0, 0);
+        fields.addView(tokLabel);
+
+        EditText maxTokensInput = new EditText(this);
+        maxTokensInput.setTextColor(Color.WHITE);
+        maxTokensInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        maxTokensInput.setText(String.valueOf(getPreferences(0).getInt("max_tokens", 512)));
+        fields.addView(maxTokensInput);
+
+        TextView presetLabel = new TextView(this);
+        presetLabel.setText("Performance preset");
+        presetLabel.setTextColor(TEXT_SOFT);
+        presetLabel.setTextSize(13);
+        presetLabel.setPadding(0, dp(12), 0, dp(4));
+        fields.addView(presetLabel);
+
+        final String detectedChip = detectChipsetLabel();
+        final String resolvedName = resolveEffectivePreset();
+        final String[] presetLabels = {
+                "Auto (" + detectedChip + " -> " + resolvedName + ")",
+                "Balanced (IO=8, PF=2, LFU, Chunk=128)",
+                "Low-RAM (IO=4, PF=2, LFU, Chunk=128)"
+        };
+        final String[] presetKeys = {"auto", "balanced", "low_ram"};
+        String savedPreset = getPreferences(0).getString("perf_preset", "auto");
+        int curIdx = "balanced".equals(savedPreset) ? 1 : ("low_ram".equals(savedPreset) ? 2 : 0);
+        android.widget.Spinner presetSpinner = new android.widget.Spinner(this);
+        android.widget.ArrayAdapter<String> presetAdapter = new android.widget.ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_dropdown_item, presetLabels);
+        presetSpinner.setAdapter(presetAdapter);
+        presetSpinner.setSelection(curIdx);
+        fields.addView(presetSpinner);
+
+        TextView verLabel = new TextView(this);
+        verLabel.setText("Build version: " + ENGINE_BUILD_VERSION);
+        verLabel.setTextColor(TEXT_SOFT);
+        verLabel.setTextSize(12);
+        verLabel.setPadding(0, dp(12), 0, 0);
+        fields.addView(verLabel);
+
         AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
                 .setTitle("Settings")
                 .setView(fields)
@@ -1458,12 +1539,25 @@ public final class ChatActivity extends Activity {
                 return;
             }
             int ms = (int) Math.round(seconds * 1000);
+            int maxTok;
+            try {
+                maxTok = Integer.parseInt(maxTokensInput.getText().toString().trim());
+            } catch (NumberFormatException e) {
+                maxTokensInput.setError("Enter 1 to 1024");
+                return;
+            }
+            if (maxTok < 1 || maxTok > 1024) {
+                maxTokensInput.setError("Enter 1 to 1024");
+                return;
+            }
             boolean fastMode = fastBox.isChecked();
             getPreferences(0).edit()
                     .putString("system_text", system.getText().toString())
                     .putInt("voice_silence_ms", ms)
                     .putBoolean("fast_mode_q2", fastMode)
                     .putBoolean(AgentTools.PREF, toolsBox.isChecked())
+                    .putInt("max_tokens", maxTok)
+                    .putString("perf_preset", presetKeys[presetSpinner.getSelectedItemPosition()])
                     .apply();
             applyEngineEnv(fastMode);
             voice.silenceMillis(ms);
