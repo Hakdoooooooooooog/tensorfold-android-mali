@@ -59,6 +59,8 @@
 
 ## Demo Video
 
+[Watch the v0.5.0-mali.1 Demo Video (`record-demo.mp4`)](https://github.com/Hakdoooooooooooog/tensorfold-android-mali/releases/download/v0.5.0-mali.1/record-demo.mp4)
+
 A Galaxy S26 Ultra, recorded on 9 Dec 2026: a short spoken chat, then in Canvas mode the model writes a small HTML page
 (touch to spray glowing particles) and the app runs it beside the chat. It has sound (1 min 59 s).
 
