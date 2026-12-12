@@ -1,5 +1,9 @@
 package com.thinkoff.tensorfold;
 
+import android.content.Intent;
+import android.content.IntentFilter;
+import android.os.BatteryManager;
+import android.os.PowerManager;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.res.ColorStateList;
@@ -187,6 +191,40 @@ public final class ChatActivity extends Activity {
      * Fast mode: 2-bit experts, and the prompt is read in chunks of 128 tokens with the dense layers on the
      * Snapdragon NPU (Hexagon HMX); without that NPU the engine reads the prompt on the GPU.
      */
+
+    private String readThermalSummary() {
+        StringBuilder out = new StringBuilder();
+        try {
+            Intent bat = registerReceiver(null, new IntentFilter(Intent.ACTION_BATTERY_CHANGED));
+            if (bat != null) {
+                int tempTenths = bat.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, -1);
+                if (tempTenths > 0) {
+                    out.append(String.format(java.util.Locale.ROOT, "%.1f\u00b0C", tempTenths / 10.0f));
+                }
+            }
+        } catch (Exception ignored) {}
+
+        if (android.os.Build.VERSION.SDK_INT >= 29) {
+            try {
+                PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+                if (pm != null) {
+                    String state;
+                    switch (pm.getCurrentThermalStatus()) {
+                        case PowerManager.THERMAL_STATUS_NONE: state = "NONE"; break;
+                        case PowerManager.THERMAL_STATUS_LIGHT: state = "LIGHT"; break;
+                        case PowerManager.THERMAL_STATUS_MODERATE: state = "MOD"; break;
+                        case PowerManager.THERMAL_STATUS_SEVERE: state = "SEV"; break;
+                        case PowerManager.THERMAL_STATUS_CRITICAL: state = "CRIT"; break;
+                        default: state = "OK"; break;
+                    }
+                    if (out.length() > 0) out.append(" ");
+                    out.append("[").append(state).append("]");
+                }
+            } catch (Exception ignored) {}
+        }
+        return out.length() > 0 ? out.toString() : "n/a";
+    }
+
     private String detectChipsetLabel() {
         String soc = (android.os.Build.VERSION.SDK_INT >= 31 && android.os.Build.SOC_MODEL != null)
                 ? android.os.Build.SOC_MODEL.trim() : "";
@@ -218,7 +256,7 @@ public final class ChatActivity extends Activity {
     private void applyEngineEnv(boolean fastMode) {
         boolean npu = fastMode;
         try {
-            String preset = getPreferences(0).getString("perf_preset", "balanced");
+            String preset = resolveEffectivePreset();
             String ioThreads = "low_ram".equals(preset) ? "4" : "8";
             int maxTok = getPreferences(0).getInt("max_tokens", 512);
             Os.setenv("TF_VK_EXP_Q2", fastMode ? "1" : "0", true);
@@ -1136,10 +1174,12 @@ public final class ChatActivity extends Activity {
 
     private static final class AssistantBubble {
         final TextView body;
+        final TextView metrics;
         final ProgressBar spinner;
 
-        AssistantBubble(TextView body, ProgressBar spinner) {
+        AssistantBubble(TextView body, TextView metrics, ProgressBar spinner) {
             this.body = body;
+            this.metrics = metrics;
             this.spinner = spinner;
         }
     }
@@ -1195,6 +1235,16 @@ public final class ChatActivity extends Activity {
         bodyLp.topMargin = dp(6);
         card.addView(body, bodyLp);
 
+        TextView metrics = new TextView(this);
+        metrics.setTextSize(10.5f);
+        metrics.setTypeface(Typeface.MONOSPACE);
+        metrics.setTextColor(TEXT_MUTED);
+        metrics.setVisibility(View.GONE);
+        LinearLayout.LayoutParams metricsLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        metricsLp.topMargin = dp(6);
+        card.addView(metrics, metricsLp);
+
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         cardLp.rightMargin = dp(24);
@@ -1206,7 +1256,7 @@ public final class ChatActivity extends Activity {
         messages.addView(row, rowLp);
         scrollToBottom(true);
 
-        return new AssistantBubble(body, spinner);
+        return new AssistantBubble(body, metrics, spinner);
     }
 
     private void loadCanvasHtml(String html) {
@@ -1297,7 +1347,9 @@ public final class ChatActivity extends Activity {
         final String formatted = history.toString();
         final StringBuilder answer = new StringBuilder();
         final int[] count = {0};
+        final long[] lastTokenNano = {0};
         final boolean[] success = {false};
+        final boolean wasLoadedBeforeTurn = modelLoadedOnce;
 
         busy = true;
         stoppedByUser = false;
@@ -1320,13 +1372,15 @@ public final class ChatActivity extends Activity {
             try {
                 EngineBridge.generate(modelPath, formatted, delta -> runOnUiThread(() -> {
                     if (epoch != turn) return;
+                    long nowNano = System.nanoTime();
                     if (firstTokenNano == 0) {
-                        firstTokenNano = System.nanoTime();
+                        firstTokenNano = nowNano;
                         modelLoadedOnce = true;
                         uiHandler.removeCallbacks(elapsedTicker);
                         reply.body.setTextColor(TEXT_SOFT);
                         reply.body.setTypeface(null, Typeface.NORMAL);
                     }
+                    lastTokenNano[0] = nowNano;
                     count[0]++;
                     String text = new String(delta, StandardCharsets.UTF_8);
                     answer.setLength(0);
@@ -1345,8 +1399,10 @@ public final class ChatActivity extends Activity {
                     success[0] = true;
                     double secs = firstTokenNano == 0 ? 0 : (System.nanoTime() - firstTokenNano) / 1e9;
                     double tps = secs > 0 ? Math.max(0, count[0] - 1) / secs : 0;
-                    setStatus(String.format("%d tokens · %.2f tok/s decode · PSS %d MB",
-                            count[0], tps, Debug.getPss() / 1024), DOT_READY, false);
+                    setStatus(String.format(java.util.Locale.ROOT,
+                            "%d tok · %.2f tok/s · PSS %dMB · %s",
+                            count[0], tps, Debug.getPss() / 1024, readThermalSummary()),
+                            DOT_READY, false);
                 });
             } catch (Throwable e) {
                 runOnUiThread(() -> {
@@ -1359,6 +1415,19 @@ public final class ChatActivity extends Activity {
                 runOnUiThread(() -> {
                     uiHandler.removeCallbacks(elapsedTicker);
                     reply.spinner.setVisibility(View.GONE);
+                    if (success[0] && count[0] > 0) {
+                        double prefillSec = firstTokenNano > genStartNano
+                                ? (firstTokenNano - genStartNano) / 1e9 : 0.0;
+                        double decodeSec = (firstTokenNano > 0 && lastTokenNano[0] > firstTokenNano)
+                                ? (lastTokenNano[0] - firstTokenNano) / 1e9 : 0.0;
+                        double decodeTps = decodeSec > 0.05 && count[0] > 1
+                                ? (count[0] - 1) / decodeSec : 0.0;
+                        String stageLabel = wasLoadedBeforeTurn ? "Prefill" : "Load+Prefill";
+                        reply.metrics.setText(String.format(java.util.Locale.ROOT,
+                                "%s %.1fs · Decode %.2f tok/s · %d tok · %s · %dMB",
+                                stageLabel, prefillSec, decodeTps, count[0], resolveEffectivePreset(), Debug.getPss() / 1024));
+                        reply.metrics.setVisibility(View.VISIBLE);
+                    }
 
                     String spoken = answer.toString();
                     boolean followUp = false;
