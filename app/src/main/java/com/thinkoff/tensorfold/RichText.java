@@ -11,7 +11,7 @@ import java.util.Set;
  * Android spans. A code block that is still streaming (no closing ```) is styled as code up to the end.
  */
 final class RichText {
-    enum Kind { CODE_BLOCK, CODE_INLINE, BOLD, KEYWORD, STRING, COMMENT, NUMBER, TAG, ATTRIBUTE, FUNCTION, LABEL }
+    enum Kind { CODE_BLOCK, CODE_INLINE, BOLD, ITALIC, HEADING1, HEADING2, HEADING3, BULLET, KEYWORD, STRING, COMMENT, NUMBER, TAG, ATTRIBUTE, FUNCTION, LABEL }
 
     static final class Run {
         final int start, end;
@@ -65,7 +65,63 @@ final class RichText {
         return new RichText(out.toString(), runs);
     }
 
-    /** Plain text with `inline code` and **bold**; unmatched markers are kept as typed. */
+    /** Syntax-highlights a standalone fenced code snippet. */
+    static RichText parseCode(String code, String lang) {
+        String c = code == null ? "" : code;
+        List<Run> runs = new ArrayList<>();
+        highlight(c, 0, lang == null ? "" : lang.toLowerCase(), runs);
+        return new RichText(c, runs);
+    }
+
+    /** Formats markdown prose (headings, lists, **bold**, *italic*, `inline code`). */
+    static RichText parseProse(String src) {
+        String s = src == null ? "" : src;
+        StringBuilder out = new StringBuilder(s.length());
+        List<Run> runs = new ArrayList<>();
+        String[] lines = s.split("\\r?\\n", -1);
+        for (int idx = 0; idx < lines.length; idx++) {
+            if (idx > 0) out.append('\n');
+            String line = lines[idx];
+            String trimmed = line.trim();
+            if (trimmed.startsWith("### ")) {
+                int st = out.length();
+                prose(trimmed.substring(4), out, runs);
+                runs.add(new Run(st, out.length(), Kind.HEADING3));
+            } else if (trimmed.startsWith("## ")) {
+                int st = out.length();
+                prose(trimmed.substring(3), out, runs);
+                runs.add(new Run(st, out.length(), Kind.HEADING2));
+            } else if (trimmed.startsWith("# ")) {
+                int st = out.length();
+                prose(trimmed.substring(2), out, runs);
+                runs.add(new Run(st, out.length(), Kind.HEADING1));
+            } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+                int st = out.length();
+                out.append("  \u2022 ");
+                runs.add(new Run(st, out.length(), Kind.BULLET));
+                prose(trimmed.substring(2), out, runs);
+            } else {
+                int dot = trimmed.indexOf(". ");
+                boolean ordered = dot > 0 && dot <= 3;
+                if (ordered) {
+                    for (int k = 0; k < dot; k++) {
+                        if (!Character.isDigit(trimmed.charAt(k))) { ordered = false; break; }
+                    }
+                }
+                if (ordered) {
+                    int st = out.length();
+                    out.append("  ").append(trimmed, 0, dot + 2);
+                    runs.add(new Run(st, out.length(), Kind.BULLET));
+                    prose(trimmed.substring(dot + 2), out, runs);
+                } else {
+                    prose(line, out, runs);
+                }
+            }
+        }
+        return new RichText(out.toString(), runs);
+    }
+
+    /** Plain text with `inline code`, **bold**, and *italic*; unmatched markers are kept as typed. */
     private static void prose(String s, StringBuilder out, List<Run> runs) {
         int i = 0;
         while (i < s.length()) {
@@ -86,6 +142,15 @@ final class RichText {
                     out.append(s, i + 2, e);
                     runs.add(new Run(st, out.length(), Kind.BOLD));
                     i = e + 2;
+                    continue;
+                }
+            } else if (c == '*' && !s.startsWith("**", i) && i + 1 < s.length() && s.charAt(i + 1) != ' ') {
+                int e = s.indexOf('*', i + 1);
+                if (e > i + 1 && s.substring(i + 1, e).indexOf('\n') < 0) {
+                    int st = out.length();
+                    out.append(s, i + 1, e);
+                    runs.add(new Run(st, out.length(), Kind.ITALIC));
+                    i = e + 1;
                     continue;
                 }
             }

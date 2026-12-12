@@ -19,7 +19,7 @@
 
 <p align="center">
   <strong>Three licences:</strong> the app in this repository (UI, voice, build scripts) is <a href="LICENSE">AGPL-3.0</a>.<br>
-  The <a href="https://github.com/ThinkOffApp/TensorFold/tree/android-0.4.0">TensorFold engine</a> that runs the model is Apache 2.0 and lives in its own repository; its NPU kernels are MIT. <a href="#licences">Details</a>
+  The <a href="https://github.com/Hakdoooooooooooog/TensorFold/tree/fix-mali-g720">TensorFold engine</a> that runs the model is Apache 2.0 and lives in its own repository; its NPU kernels are MIT. <a href="#licences">Details</a>
 </p>
 
 <p align="center">
@@ -38,7 +38,7 @@
   <img src="docs/img/android-0.4.0.png" alt="TensorFold for Android 0.4.0 on a Galaxy Z Fold8: the model wrote a fireworks animation, shown live next to its code. Fast mode, best runs: Fold8 22.5 tok/s prompt reading and 15.1 tok/s writing; S26 Ultra 19.6 and 13.6 tok/s. Exact mode: Fold8 8.9 and 10.5, S26 Ultra 9.4 and 11.3 tok/s." width="100%">
 </p>
 
-**Download:** [LocalFrontier-0.4.0.apk](https://github.com/ThinkOffApp/tensorfold-android/releases/tag/v0.4.0) (release v0.4.0).
+**Download:** [TensorFold-v0.5.0-mali.1-arm64-v8a.apk](https://github.com/Hakdoooooooooooog/tensorfold-android-mali/releases/tag/v0.5.0-mali.1) (release v0.5.0-mali.1).
 
 ### Quick Start
 
@@ -48,6 +48,14 @@
 3. **Tap Download Model** in the app (about 47 GB, Wi-Fi only by default; it resumes after a pause).
 4. **Optional:** turn on **Fast mode** in Settings. On Snapdragon phones with the newest Hexagon NPU (v81) it reads
    prompts on the NPU; elsewhere it reads them on the GPU.
+
+## What's New in `v0.5.0-mali.1`
+
+- **Configurable Thinking (`Auto` / `Off` / `Low` / `High`):** Passes `TF_VK_REASONING_EFFORT` to the Vulkan chat engine with automatic model (`chat_template.jinja`) and device (RAM + Vulkan) detection, plus `+384` token headroom (capped at `1024`) when thinking is active.
+- **Collapsible Thought Drawer:** Keeps `<think>` / `</think>` reasoning out of the main reply bubble inside a left-accented drawer that auto-collapses once the answer begins.
+- **Structured Markdown & Code Cards:** Renders fenced code blocks in dedicated dark cards with language badges, horizontal scrolling, syntax highlighting, and per-block **Copy** buttons, alongside styled tables (with copy support), blockquotes, headings, and lists.
+- **Upgraded Thread & Settings Sheet:** Adds asymmetric message corners, timestamps, full-reply **Copy**, hairline metrics dividers, and a scrollable dark-card Settings sheet with sticky actions and a system-prompt reset button.
+- **Mali / MediaTek Vulkan Testing:** Tested on Android Vulkan with a MediaTek Dimensity 8400 Ultra / Mali-G720 setup in addition to the upstream Snapdragon/Adreno devices.
 
 ## Demo Video
 
@@ -269,7 +277,7 @@ Three licences apply to the code that ends up on the phone (the model has its ow
 | Part | Licence | Where it lives |
 | --- | --- | --- |
 | **The app** (UI, voice, build scripts) | **AGPL-3.0-only** | This repository, [`LICENSE`](LICENSE) |
-| **The TensorFold engine** (runs the model) | **Apache License 2.0** | [ThinkOffApp/TensorFold](https://github.com/ThinkOffApp/TensorFold/tree/android-0.4.0), a fork of [ashhart/TensorFold](https://github.com/ashhart/TensorFold) |
+| **The TensorFold engine** (runs the model) | **Apache License 2.0** | [ThinkOffApp/TensorFold](https://github.com/Hakdoooooooooooog/TensorFold/tree/fix-mali-g720), a fork of [ashhart/TensorFold](https://github.com/ashhart/TensorFold) |
 | **The NPU kernels** (`libhmx_prefill_skel.so`, Fast mode) | MIT, adapted from [llama.cpp](https://github.com/ggml-org/llama.cpp) `ggml-hexagon`, notice kept | In the engine repository, `vulkan_m1/hmx/`. No Qualcomm SDK source is compiled in |
 | **The model** (`Qwen4-35B-A3B-NVFP4`) | Apache License 2.0, by its authors | [Hugging Face](https://huggingface.co/RadixArk/Qwen4-35B-A3B-NVFP4), downloaded separately, never stored here |
 | **Names and logos** | Not licensed | [`TRADEMARKS.md`](TRADEMARKS.md) |
@@ -294,4 +302,4 @@ Not covered by that licence:
 
 Pull requests, bug reports and suggestions are welcome. Contributions to this repository are accepted under the
 repository's licence, AGPL-3.0-only. Changes to the engine itself belong in the
-[engine repository](https://github.com/ThinkOffApp/TensorFold/tree/android-0.4.0).
+[engine repository](https://github.com/Hakdoooooooooooog/TensorFold/tree/fix-mali-g720).

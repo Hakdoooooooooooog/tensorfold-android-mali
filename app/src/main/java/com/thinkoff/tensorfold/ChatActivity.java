@@ -48,7 +48,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class ChatActivity extends Activity {
-    private static final String ENGINE_BUILD_VERSION = "v0.4.0-mali.3";
+    private static final String ENGINE_BUILD_VERSION = "v0.5.0-mali.1";
 
     // LocalFrontier / TensorFold dark theme (matching iPhone TFTheme)
     private static final int BG = 0xFF08080C;
@@ -256,27 +256,40 @@ public final class ChatActivity extends Activity {
         super.onDestroy();
     }
 
-    private static String[] splitThinkAndAnswer(String raw) {
+    private String[] splitThinkAndAnswer(String raw) {
+        return splitThinkAndAnswer(raw, !"off".equals(resolveEffectiveThinking()));
+    }
+
+    private static String[] splitThinkAndAnswer(String raw, boolean promptOpenedThink) {
         if (raw == null) return new String[]{"", ""};
+        if (promptOpenedThink && !raw.contains("<think>") && !raw.contains("</think>")) {
+            return new String[]{raw.trim(), ""};
+        }
         StringBuilder thought = new StringBuilder();
         StringBuilder visible = new StringBuilder();
         int idx = 0;
         while (idx < raw.length()) {
             int open = raw.indexOf("<think>", idx);
+            int close = raw.indexOf("</think>", idx);
+            if (close >= 0 && (open < 0 || close < open)) {
+                thought.append(raw, idx, close);
+                idx = close + "</think>".length();
+                continue;
+            }
             if (open < 0) {
                 visible.append(raw.substring(idx));
                 break;
             }
             visible.append(raw, idx, open);
             int afterOpen = open + "<think>".length();
-            int close = raw.indexOf("</think>", afterOpen);
-            if (close < 0) {
+            int matchClose = raw.indexOf("</think>", afterOpen);
+            if (matchClose < 0) {
                 thought.append(raw.substring(afterOpen));
                 idx = raw.length();
                 break;
             }
-            thought.append(raw, afterOpen, close);
-            idx = close + "</think>".length();
+            thought.append(raw, afterOpen, matchClose);
+            idx = matchClose + "</think>".length();
         }
 
         String t = thought.toString().trim();
@@ -334,6 +347,51 @@ public final class ChatActivity extends Activity {
         return "balanced";
     }
 
+    private Boolean cachedModelSupportsThinking = null;
+
+    private boolean modelSupportsThinking() {
+        if (cachedModelSupportsThinking != null) return cachedModelSupportsThinking;
+        try {
+            java.io.File base = new java.io.File(getExternalFilesDir(null), "model");
+            for (String rel : new String[]{"chat_template.jinja", "tokenizer-compat/chat_template.jinja"}) {
+                java.io.File f = new java.io.File(base, rel);
+                if (f.isFile()) {
+                    String tpl = new String(java.nio.file.Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+                    cachedModelSupportsThinking = tpl.contains("enable_thinking") || tpl.contains("</think>");
+                    return cachedModelSupportsThinking;
+                }
+            }
+        } catch (Exception ignored) {}
+        cachedModelSupportsThinking = false;
+        return false;
+    }
+
+    private long getDeviceTotalRamGb() {
+        try {
+            android.app.ActivityManager am = (android.app.ActivityManager) getSystemService(ACTIVITY_SERVICE);
+            if (am != null) {
+                android.app.ActivityManager.MemoryInfo mi = new android.app.ActivityManager.MemoryInfo();
+                am.getMemoryInfo(mi);
+                return Math.round(mi.totalMem / (1024.0 * 1024.0 * 1024.0));
+            }
+        } catch (Exception ignored) {}
+        return 0;
+    }
+
+    private boolean deviceSupportsThinking() {
+        boolean vulkanEnabled = !"1".equals(Os.getenv("TF_DISABLE_VULKAN"));
+        return vulkanEnabled && getDeviceTotalRamGb() >= 8 && "balanced".equals(resolveEffectivePreset());
+    }
+
+    private String resolveEffectiveThinking() {
+        if (!modelSupportsThinking()) return "off";
+        String pref = getPreferences(0).getString("thinking_mode", "auto");
+        if ("off".equals(pref) || "low".equals(pref) || "high".equals(pref)) {
+            return pref;
+        }
+        return deviceSupportsThinking() ? "low" : "off";
+    }
+
     private void applyEngineEnv(boolean fastMode) {
         boolean npu = fastMode;
         try {
@@ -347,7 +405,10 @@ public final class ChatActivity extends Activity {
             Os.setenv("TF_VK_PF_MAX", "2", true);
             Os.setenv("TF_VK_EVICT", "lfu", true);
             Os.setenv("TF_VK_IO_CHUNKS", "2", true);
-            Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(maxTok), true);
+            String effThink = resolveEffectiveThinking();
+            int effectiveMaxTok = !"off".equals(effThink) ? Math.min(1024, maxTok + 384) : maxTok;
+            Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(effectiveMaxTok), true);
+            Os.setenv("TF_VK_REASONING_EFFORT", resolveEffectiveThinking(), true);
             // The NPU looks for its kernel library in the app's own native library folder first.
             Os.setenv("ADSP_LIBRARY_PATH", getApplicationInfo().nativeLibraryDir
                     + ";/vendor/lib/rfsa/dsp/sdk;/vendor/lib/rfsa/adsp", true);
@@ -1217,29 +1278,91 @@ public final class ChatActivity extends Activity {
         }
     }
 
+    private android.graphics.drawable.Drawable asymmetricBubbleBg(int fill, int stroke, int rDp, int tightCornerIdx) {
+        android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable();
+        d.setColor(fill);
+        float r = dp(rDp);
+        float s = dp(6);
+        float[] radii = {r, r, r, r, r, r, r, r};
+        radii[tightCornerIdx * 2] = s;
+        radii[tightCornerIdx * 2 + 1] = s;
+        d.setCornerRadii(radii);
+        if (stroke != 0) d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    private android.graphics.drawable.Drawable userBubbleGradient() {
+        android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.TL_BR,
+                new int[]{PURPLE, DEEP_MAGENTA});
+        float r = dp(18);
+        float s = dp(6);
+        d.setCornerRadii(new float[]{r, r, r, r, s, s, r, r});
+        return d;
+    }
+
+    private android.graphics.drawable.Drawable thoughtRailBg() {
+        android.graphics.drawable.GradientDrawable base = new android.graphics.drawable.GradientDrawable();
+        base.setColor(0xFF121020);
+        base.setCornerRadius(dp(10));
+        base.setStroke(dp(1), BORDER);
+
+        android.graphics.drawable.GradientDrawable bar = new android.graphics.drawable.GradientDrawable();
+        bar.setColor(PURPLE);
+        bar.setCornerRadius(dp(2));
+
+        android.graphics.drawable.LayerDrawable ld = new android.graphics.drawable.LayerDrawable(
+                new android.graphics.drawable.Drawable[]{base, bar});
+        ld.setLayerGravity(1, Gravity.START | Gravity.FILL_VERTICAL);
+        ld.setLayerWidth(1, dp(3));
+        ld.setLayerInset(1, dp(1), dp(6), 0, dp(6));
+        return ld;
+    }
+
+    private android.graphics.drawable.Drawable metricsTopDividerBg() {
+        android.graphics.drawable.GradientDrawable line = new android.graphics.drawable.GradientDrawable();
+        line.setColor(BORDER);
+        android.graphics.drawable.LayerDrawable ld = new android.graphics.drawable.LayerDrawable(
+                new android.graphics.drawable.Drawable[]{line});
+        ld.setLayerGravity(0, Gravity.TOP | Gravity.FILL_HORIZONTAL);
+        ld.setLayerHeight(0, dp(1));
+        return ld;
+    }
+
     private void addUserBubble(String text) {
         welcomeContainer.setVisibility(View.GONE);
 
         LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setOrientation(LinearLayout.VERTICAL);
         row.setGravity(Gravity.END);
 
         TextView v = new TextView(this);
         v.setText(text);
         v.setTextSize(15.5f);
+        v.setLineSpacing(dp(2), 1.0f);
         v.setTextColor(Color.WHITE);
-        v.setBackground(userGradient(18));
-        v.setPadding(dp(14), dp(10), dp(14), dp(10));
+        v.setBackground(userBubbleGradient());
+        v.setPadding(dp(15), dp(10), dp(15), dp(10));
         v.setTextIsSelectable(true);
 
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.leftMargin = dp(44);
+        lp.leftMargin = dp(48);
         row.addView(v, lp);
+
+        TextView ts = new TextView(this);
+        ts.setText(new java.text.SimpleDateFormat("h:mm a", java.util.Locale.getDefault()).format(new java.util.Date()));
+        ts.setTextSize(10f);
+        ts.setTextColor(TEXT_DIM);
+        LinearLayout.LayoutParams tsLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tsLp.topMargin = dp(3);
+        tsLp.rightMargin = dp(4);
+        row.addView(ts, tsLp);
 
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rowLp.bottomMargin = dp(10);
+        rowLp.bottomMargin = dp(12);
         messages.addView(row, rowLp);
         scrollToBottom(true);
     }
@@ -1271,14 +1394,23 @@ public final class ChatActivity extends Activity {
 
     private CharSequence styled(String text, boolean finalize) {
         String srcText = text == null ? "" : text;
-        if (finalize) {
-            srcText = srcText.replaceAll("(?m)^#{1,6}\\s+", "");
-        }
         RichText r = RichText.parse(srcText);
+        return applyRuns(r);
+    }
+
+    private CharSequence styledProse(String text) {
+        return applyRuns(RichText.parseProse(text));
+    }
+
+    private CharSequence styledCode(String code, String lang) {
+        return applyRuns(RichText.parseCode(code, lang));
+    }
+
+    private CharSequence applyRuns(RichText r) {
         android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder(r.text);
         int flags = android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
         for (RichText.Run run : r.runs) {
-            if (run.end <= run.start) continue;
+            if (run.end <= run.start || run.end > sb.length()) continue;
             switch (run.kind) {
                 case CODE_BLOCK:
                     sb.setSpan(new android.text.style.TypefaceSpan("monospace"), run.start, run.end, flags);
@@ -1288,12 +1420,36 @@ public final class ChatActivity extends Activity {
                     break;
                 case CODE_INLINE:
                     sb.setSpan(new android.text.style.TypefaceSpan("monospace"), run.start, run.end, flags);
-                    sb.setSpan(new android.text.style.BackgroundColorSpan(0x26FFFFFF), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.RelativeSizeSpan(0.90f), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.BackgroundColorSpan(0x28FFFFFF), run.start, run.end, flags);
                     sb.setSpan(new android.text.style.ForegroundColorSpan(0xFFFFB3E6), run.start, run.end, flags);
                     break;
                 case BOLD:
                     sb.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), run.start, run.end, flags);
                     sb.setSpan(new android.text.style.ForegroundColorSpan(0xFFFFFFFF), run.start, run.end, flags);
+                    break;
+                case ITALIC:
+                    sb.setSpan(new android.text.style.StyleSpan(Typeface.ITALIC), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.ForegroundColorSpan(TEXT_SOFT), run.start, run.end, flags);
+                    break;
+                case HEADING1:
+                    sb.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.RelativeSizeSpan(1.22f), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.ForegroundColorSpan(0xFFFFFFFF), run.start, run.end, flags);
+                    break;
+                case HEADING2:
+                    sb.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.RelativeSizeSpan(1.13f), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.ForegroundColorSpan(0xFFFFFFFF), run.start, run.end, flags);
+                    break;
+                case HEADING3:
+                    sb.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.RelativeSizeSpan(1.06f), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.ForegroundColorSpan(LAVENDER), run.start, run.end, flags);
+                    break;
+                case BULLET:
+                    sb.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.ForegroundColorSpan(LAVENDER), run.start, run.end, flags);
                     break;
                 case LABEL:
                     sb.setSpan(new android.text.style.TypefaceSpan("monospace"), run.start, run.end, flags);
@@ -1312,7 +1468,7 @@ public final class ChatActivity extends Activity {
                         case NUMBER: color = 0xFFFF9800; break;
                         case TAG: color = 0xFFFF4F9A; break;
                         case ATTRIBUTE: color = 0xFFFFD740; break;
-                        default: color = 0xFFFF80AB; break;   // FUNCTION
+                        default: color = 0xFFFF80AB; break;
                     }
                     sb.setSpan(new android.text.style.ForegroundColorSpan(color), run.start, run.end, flags);
             }
@@ -1320,21 +1476,314 @@ public final class ChatActivity extends Activity {
         return sb;
     }
 
+    private void copyToClipboard(String label, String text, TextView feedbackBtn, String defaultLabel) {
+        if (text == null || text.isEmpty()) return;
+        android.content.ClipboardManager cm = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+        if (cm != null) {
+            cm.setPrimaryClip(android.content.ClipData.newPlainText(label, text));
+            feedbackBtn.setText("Copied ✓");
+            feedbackBtn.setTextColor(DOT_READY);
+            feedbackBtn.postDelayed(() -> {
+                feedbackBtn.setText(defaultLabel);
+                feedbackBtn.setTextColor(TEXT_MUTED);
+            }, 1500);
+        }
+    }
+
+    private View buildCodeBlockView(String lang, String code) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(rounded(0xFF0B0B12, 12, BORDER_STRONG, 1));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        android.graphics.drawable.GradientDrawable hBg = new android.graphics.drawable.GradientDrawable();
+        hBg.setColor(0xFF171726);
+        float r = dp(11);
+        hBg.setCornerRadii(new float[]{r, r, r, r, 0, 0, 0, 0});
+        header.setBackground(hBg);
+        header.setPadding(dp(12), dp(6), dp(8), dp(6));
+
+        TextView langTv = new TextView(this);
+        String displayLang = (lang == null || lang.trim().isEmpty()) ? "CODE" : lang.trim().toUpperCase(java.util.Locale.ROOT);
+        langTv.setText(displayLang);
+        langTv.setTextSize(10.5f);
+        langTv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        langTv.setTextColor(LAVENDER);
+        header.addView(langTv);
+
+        View spacer = new View(this);
+        header.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        final TextView copyCodeBtn = new TextView(this);
+        copyCodeBtn.setText("Copy");
+        copyCodeBtn.setTextSize(10.5f);
+        copyCodeBtn.setTextColor(TEXT_MUTED);
+        copyCodeBtn.setBackground(rounded(SURFACE_RAISED, 8, BORDER, 1));
+        copyCodeBtn.setPadding(dp(8), dp(3), dp(8), dp(3));
+        copyCodeBtn.setOnClickListener(v -> copyToClipboard("Code Block", code, copyCodeBtn, "Copy"));
+        header.addView(copyCodeBtn);
+
+        box.addView(header, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        View div = new View(this);
+        div.setBackgroundColor(BORDER);
+        box.addView(div, new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+
+        android.widget.HorizontalScrollView hsv = new android.widget.HorizontalScrollView(this);
+        hsv.setFillViewport(true);
+        hsv.setHorizontalScrollBarEnabled(true);
+
+        TextView codeTv = new TextView(this);
+        codeTv.setText(styledCode(code, lang));
+        codeTv.setTypeface(Typeface.MONOSPACE);
+        codeTv.setTextSize(12.5f);
+        codeTv.setTextColor(0xFFECECEC);
+        codeTv.setLineSpacing(dp(3), 1.0f);
+        codeTv.setPadding(dp(12), dp(10), dp(12), dp(10));
+        codeTv.setHorizontallyScrolling(true);
+        codeTv.setTextIsSelectable(true);
+        hsv.addView(codeTv, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT));
+
+        box.addView(hsv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        return box;
+    }
+
+    private View buildQuoteBlockView(String quoteText) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setBackground(thoughtRailBg());
+        box.setPadding(dp(14), dp(8), dp(12), dp(8));
+
+        TextView tv = new TextView(this);
+        tv.setText(styledProse(quoteText));
+        tv.setTextSize(14f);
+        tv.setLineSpacing(dp(3), 1.0f);
+        tv.setTextColor(TEXT_SOFT);
+        tv.setTextIsSelectable(true);
+        box.addView(tv);
+        return box;
+    }
+
+    private static java.util.List<String> splitTableRow(String line) {
+        String s = line.trim();
+        if (s.startsWith("|")) s = s.substring(1);
+        if (s.endsWith("|")) s = s.substring(0, s.length() - 1);
+        String[] raw = s.split("\\|", -1);
+        java.util.List<String> cells = new java.util.ArrayList<>(raw.length);
+        for (String c : raw) cells.add(c.trim());
+        return cells;
+    }
+
+    private static boolean isTableSeparator(String line) {
+        String s = line.trim();
+        return s.contains("-") && s.matches("^\\|?[\\s:-]+\\|[\\s|:-]*$");
+    }
+
+    private View buildTableBlockView(java.util.List<String> tableLines) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(rounded(0xFF0E0E18, 12, BORDER_STRONG, 1));
+
+        LinearLayout header = new LinearLayout(this);
+        header.setOrientation(LinearLayout.HORIZONTAL);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.setPadding(dp(12), dp(5), dp(8), dp(5));
+
+        TextView lbl = new TextView(this);
+        lbl.setText("TABLE");
+        lbl.setTextSize(10f);
+        lbl.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        lbl.setTextColor(TEXT_MUTED);
+        header.addView(lbl);
+
+        View spacer = new View(this);
+        header.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        final String rawTable = String.join("\n", tableLines);
+        final TextView copyTbl = new TextView(this);
+        copyTbl.setText("Copy");
+        copyTbl.setTextSize(10.5f);
+        copyTbl.setTextColor(TEXT_MUTED);
+        copyTbl.setBackground(rounded(SURFACE_RAISED, 8, BORDER, 1));
+        copyTbl.setPadding(dp(8), dp(2), dp(8), dp(2));
+        copyTbl.setOnClickListener(v -> copyToClipboard("Table", rawTable, copyTbl, "Copy"));
+        header.addView(copyTbl);
+        card.addView(header);
+
+        android.widget.HorizontalScrollView hsv = new android.widget.HorizontalScrollView(this);
+        hsv.setFillViewport(true);
+        android.widget.TableLayout tl = new android.widget.TableLayout(this);
+        tl.setStretchAllColumns(true);
+
+        int rowNum = 0;
+        for (int i = 0; i < tableLines.size(); i++) {
+            if (i == 1 && isTableSeparator(tableLines.get(i))) continue;
+            android.widget.TableRow tr = new android.widget.TableRow(this);
+            boolean isHdr = (rowNum == 0);
+            tr.setBackgroundColor(isHdr ? 0xFF1A1A2C : (rowNum % 2 == 1 ? 0xFF0E0E18 : 0xFF131322));
+            for (String cell : splitTableRow(tableLines.get(i))) {
+                TextView tv = new TextView(this);
+                tv.setText(styledProse(cell));
+                tv.setTextSize(isHdr ? 12.5f : 13f);
+                tv.setTextColor(isHdr ? Color.WHITE : TEXT_SOFT);
+                if (isHdr) tv.setTypeface(null, Typeface.BOLD);
+                tv.setPadding(dp(10), dp(7), dp(10), dp(7));
+                tv.setTextIsSelectable(true);
+                tr.addView(tv);
+            }
+            tl.addView(tr);
+            rowNum++;
+        }
+        hsv.addView(tl);
+        card.addView(hsv);
+        return card;
+    }
+
+    private void addProseBlock(LinearLayout container, String text) {
+        String trimmed = text.trim();
+        if (trimmed.isEmpty()) return;
+        TextView tv = new TextView(this);
+        tv.setText(styledProse(trimmed));
+        tv.setTextSize(15.5f);
+        tv.setLineSpacing(dp(4), 1.0f);
+        tv.setTextColor(TEXT_SOFT);
+        tv.setTextIsSelectable(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        if (container.getChildCount() > 0) lp.topMargin = dp(8);
+        container.addView(tv, lp);
+    }
+
+    private void renderFormattedReply(AssistantBubble reply, String markdown) {
+        String md = markdown == null ? "" : markdown;
+        reply.rawAnswer = md;
+        reply.blocksContainer.removeAllViews();
+
+        String[] lines = md.split("\\r?\\n", -1);
+        StringBuilder proseBuf = new StringBuilder();
+        int i = 0;
+        while (i < lines.length) {
+            String line = lines[i];
+            String trimmed = line.trim();
+
+            // 1. Fenced code block
+            if (trimmed.startsWith("```")) {
+                if (proseBuf.length() > 0) {
+                    addProseBlock(reply.blocksContainer, proseBuf.toString());
+                    proseBuf.setLength(0);
+                }
+                String lang = trimmed.substring(3).trim();
+                StringBuilder codeBuf = new StringBuilder();
+                i++;
+                while (i < lines.length && !lines[i].trim().startsWith("```")) {
+                    if (codeBuf.length() > 0) codeBuf.append('\n');
+                    codeBuf.append(lines[i]);
+                    i++;
+                }
+                if (i < lines.length && lines[i].trim().startsWith("```")) i++;
+                View codeView = buildCodeBlockView(lang, codeBuf.toString());
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                if (reply.blocksContainer.getChildCount() > 0) lp.topMargin = dp(8);
+                reply.blocksContainer.addView(codeView, lp);
+                continue;
+            }
+
+            // 2. Markdown table
+            if (line.contains("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+                if (proseBuf.length() > 0) {
+                    addProseBlock(reply.blocksContainer, proseBuf.toString());
+                    proseBuf.setLength(0);
+                }
+                java.util.List<String> tLines = new java.util.ArrayList<>();
+                while (i < lines.length && lines[i].contains("|") && !lines[i].trim().isEmpty()) {
+                    tLines.add(lines[i]);
+                    i++;
+                }
+                View tblView = buildTableBlockView(tLines);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                if (reply.blocksContainer.getChildCount() > 0) lp.topMargin = dp(8);
+                reply.blocksContainer.addView(tblView, lp);
+                continue;
+            }
+
+            // 3. Blockquote
+            if (trimmed.startsWith(">")) {
+                if (proseBuf.length() > 0) {
+                    addProseBlock(reply.blocksContainer, proseBuf.toString());
+                    proseBuf.setLength(0);
+                }
+                StringBuilder qBuf = new StringBuilder();
+                while (i < lines.length && lines[i].trim().startsWith(">")) {
+                    String ql = lines[i].trim().substring(1);
+                    if (ql.startsWith(" ")) ql = ql.substring(1);
+                    if (qBuf.length() > 0) qBuf.append('\n');
+                    qBuf.append(ql);
+                    i++;
+                }
+                View qView = buildQuoteBlockView(qBuf.toString());
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                if (reply.blocksContainer.getChildCount() > 0) lp.topMargin = dp(8);
+                reply.blocksContainer.addView(qView, lp);
+                continue;
+            }
+
+            // 4. Horizontal rule
+            if (trimmed.matches("^(---+|\\*\\*\\*+|___+)$")) {
+                if (proseBuf.length() > 0) {
+                    addProseBlock(reply.blocksContainer, proseBuf.toString());
+                    proseBuf.setLength(0);
+                }
+                View hr = new View(this);
+                hr.setBackgroundColor(BORDER_STRONG);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.MATCH_PARENT, dp(1));
+                lp.topMargin = dp(10);
+                lp.bottomMargin = dp(4);
+                reply.blocksContainer.addView(hr, lp);
+                i++;
+                continue;
+            }
+
+            if (proseBuf.length() > 0) proseBuf.append('\n');
+            proseBuf.append(line);
+            i++;
+        }
+
+        if (proseBuf.length() > 0) {
+            addProseBlock(reply.blocksContainer, proseBuf.toString());
+        }
+
+        reply.body.setVisibility(View.GONE);
+        reply.blocksContainer.setVisibility(View.VISIBLE);
+    }
+
     private static final class AssistantBubble {
         final TextView thoughtToggle;
         final TextView thoughtBody;
         final TextView body;
+        final LinearLayout blocksContainer;
         final TextView metrics;
         final ProgressBar spinner;
+        String rawAnswer = "";
         long thinkStartNano = 0;
         long thinkEndNano = 0;
         boolean userToggledThought = false;
         boolean autoCollapsedOnce = false;
 
-        AssistantBubble(TextView thoughtToggle, TextView thoughtBody, TextView body, TextView metrics, ProgressBar spinner) {
+        AssistantBubble(TextView thoughtToggle, TextView thoughtBody, TextView body, LinearLayout blocksContainer, TextView metrics, ProgressBar spinner) {
             this.thoughtToggle = thoughtToggle;
             this.thoughtBody = thoughtBody;
             this.body = body;
+            this.blocksContainer = blocksContainer;
             this.metrics = metrics;
             this.spinner = spinner;
         }
@@ -1349,25 +1798,25 @@ public final class ChatActivity extends Activity {
 
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(rounded(SURFACE, 18, BORDER, 1));
-        card.setPadding(dp(14), dp(11), dp(14), dp(12));
+        card.setBackground(asymmetricBubbleBg(SURFACE, BORDER_STRONG, 18, 0));
+        card.setPadding(dp(15), dp(12), dp(15), dp(12));
 
-        // Header: logo + model name + spinning indicator
+        // Header: logo + model name + spinner + right-aligned Copy pill
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
 
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.tensorfold_logo);
-        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(15), dp(15));
-        logoLp.setMarginEnd(dp(6));
+        LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(16), dp(16));
+        logoLp.setMarginEnd(dp(7));
         header.addView(logo, logoLp);
 
         TextView name = new TextView(this);
         name.setText(MODEL_DISPLAY);
-        name.setTextSize(11.5f);
+        name.setTextSize(12f);
         name.setTypeface(null, Typeface.BOLD);
-        name.setTextColor(0xE6E6B8FF);
+        name.setTextColor(LAVENDER);
         header.addView(name);
 
         ProgressBar spinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
@@ -1376,69 +1825,97 @@ public final class ChatActivity extends Activity {
         spLp.setMarginStart(dp(8));
         header.addView(spinner, spLp);
 
-        card.addView(header);
+        View spacer = new View(this);
+        header.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        final TextView copyBtn = new TextView(this);
+        copyBtn.setText("Copy");
+        copyBtn.setTextSize(11f);
+        copyBtn.setTextColor(TEXT_MUTED);
+        copyBtn.setBackground(rounded(SURFACE_RAISED, 10, BORDER, 1));
+        copyBtn.setPadding(dp(9), dp(3), dp(9), dp(3));
+        header.addView(copyBtn);
+
+        card.addView(header, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         final TextView thoughtBody = new TextView(this);
         thoughtBody.setTextSize(12.5f);
-        thoughtBody.setLineSpacing(dp(2), 1.0f);
+        thoughtBody.setLineSpacing(dp(3), 1.0f);
         thoughtBody.setTextColor(TEXT_MUTED);
-        thoughtBody.setBackground(rounded(0xFF141122, 10, BORDER, 1));
-        thoughtBody.setPadding(dp(10), dp(8), dp(10), dp(8));
+        thoughtBody.setBackground(thoughtRailBg());
+        thoughtBody.setPadding(dp(14), dp(9), dp(12), dp(9));
         thoughtBody.setTextIsSelectable(true);
         thoughtBody.setVisibility(View.GONE);
         LinearLayout.LayoutParams thoughtBodyLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        thoughtBodyLp.topMargin = dp(4);
+        thoughtBodyLp.topMargin = dp(6);
 
         final TextView thoughtToggle = new TextView(this);
         thoughtToggle.setText("▸ Thought");
         thoughtToggle.setTextSize(12f);
         thoughtToggle.setTypeface(null, Typeface.BOLD);
         thoughtToggle.setTextColor(LAVENDER);
-        thoughtToggle.setBackground(rounded(0xFF1B1630, 12, BORDER, 1));
-        thoughtToggle.setPadding(dp(10), dp(5), dp(10), dp(5));
+        thoughtToggle.setBackground(rounded(0xFF1D1736, 12, BORDER_STRONG, 1));
+        thoughtToggle.setPadding(dp(11), dp(5), dp(11), dp(5));
         thoughtToggle.setVisibility(View.GONE);
         LinearLayout.LayoutParams thoughtToggleLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        thoughtToggleLp.topMargin = dp(8);
+        thoughtToggleLp.topMargin = dp(10);
         card.addView(thoughtToggle, thoughtToggleLp);
         card.addView(thoughtBody, thoughtBodyLp);
 
         // Body
-        TextView body = new TextView(this);
+        final TextView body = new TextView(this);
         body.setText(modelLoadedOnce ? "Thinking…" : "Loading model & thinking…");
         body.setTextSize(15.5f);
-        body.setLineSpacing(dp(3), 1.0f);
+        body.setLineSpacing(dp(4), 1.0f);
         body.setTextColor(TEXT_MUTED);
         body.setTypeface(null, Typeface.ITALIC);
         body.setTextIsSelectable(true);
         LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        bodyLp.topMargin = dp(6);
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        bodyLp.topMargin = dp(8);
         card.addView(body, bodyLp);
+
+        final LinearLayout blocksContainer = new LinearLayout(this);
+        blocksContainer.setOrientation(LinearLayout.VERTICAL);
+        blocksContainer.setVisibility(View.GONE);
+        LinearLayout.LayoutParams blocksLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        blocksLp.topMargin = dp(8);
+        card.addView(blocksContainer, blocksLp);
 
         TextView metrics = new TextView(this);
         metrics.setTextSize(10.5f);
         metrics.setTypeface(Typeface.MONOSPACE);
-        metrics.setTextColor(TEXT_MUTED);
+        metrics.setTextColor(TEXT_DIM);
+        metrics.setBackground(metricsTopDividerBg());
+        metrics.setPadding(0, dp(8), 0, 0);
         metrics.setVisibility(View.GONE);
         LinearLayout.LayoutParams metricsLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        metricsLp.topMargin = dp(6);
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        metricsLp.topMargin = dp(10);
         card.addView(metrics, metricsLp);
 
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        cardLp.rightMargin = dp(24);
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cardLp.rightMargin = dp(12);
         row.addView(card, cardLp);
 
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rowLp.bottomMargin = dp(12);
+        rowLp.bottomMargin = dp(14);
         messages.addView(row, rowLp);
         scrollToBottom(true);
 
-        final AssistantBubble bubble = new AssistantBubble(thoughtToggle, thoughtBody, body, metrics, spinner);
+        final AssistantBubble bubble = new AssistantBubble(thoughtToggle, thoughtBody, body, blocksContainer, metrics, spinner);
+        copyBtn.setOnClickListener(v -> {
+            String replyText = (bubble.rawAnswer != null && !bubble.rawAnswer.trim().isEmpty())
+                    ? bubble.rawAnswer.trim()
+                    : (body.getText() == null ? "" : body.getText().toString().trim());
+            copyToClipboard("TensorFold Reply", replyText, copyBtn, "Copy");
+        });
         thoughtToggle.setOnClickListener(v -> {
             bubble.userToggledThought = true;
             boolean open = thoughtBody.getVisibility() == View.VISIBLE;
@@ -1603,7 +2080,13 @@ public final class ChatActivity extends Activity {
                         }
                     }
                     String shown = parts[1];
-                    reply.body.setText(shown.isEmpty() ? (hasThought ? "Thinking…" : "…") : styled(shown));
+                    reply.rawAnswer = shown;
+                    if (shown.isEmpty() && hasThought) {
+                        reply.body.setVisibility(View.GONE);
+                    } else {
+                        reply.body.setVisibility(View.VISIBLE);
+                        reply.body.setText(shown.isEmpty() ? "…" : styled(shown));
+                    }
                     voice.generationText(shown);
 
                     double secs = (System.nanoTime() - firstTokenNano) / 1e9;
@@ -1623,6 +2106,8 @@ public final class ChatActivity extends Activity {
                 });
             } catch (Throwable e) {
                 runOnUiThread(() -> {
+                    reply.blocksContainer.setVisibility(View.GONE);
+                    reply.body.setVisibility(View.VISIBLE);
                     reply.body.setTextColor(DOT_ERROR);
                     reply.body.setTypeface(null, Typeface.NORMAL);
                     reply.body.setText("Engine error: " + e.getMessage());
@@ -1661,7 +2146,7 @@ public final class ChatActivity extends Activity {
                         }
                         String finalAnswer = finalParts[1].isEmpty() ? finalParts[0] : finalParts[1];
                         if (!finalAnswer.isEmpty()) {
-                            reply.body.setText(styled(finalAnswer, true));
+                            renderFormattedReply(reply, finalAnswer);
                         }
                         transcriptEntries.add("## Assistant\n" + finalAnswer + "\n\n_" + metricLine + "_");
                     }
@@ -1687,7 +2172,7 @@ public final class ChatActivity extends Activity {
                                     followUp |= r.answer;
                                 }
                                 followUp &= depth < 2;
-                                reply.body.setText(styled(lines.toString()));
+                                renderFormattedReply(reply, lines.toString());
                                 spoken = said.toString();
                             } else {
                                 history.put(new JSONObject().put("role", "assistant").put("content", fullReply));
@@ -1695,7 +2180,7 @@ public final class ChatActivity extends Activity {
                                 if (parsed != null && depth < 2 && AgentTools.claimsAction(parsed.text)) {
                                     // Said it did something, ran nothing: ask once more, out of the user's sight.
                                     history.put(new JSONObject().put("role", "user").put("content", AgentTools.NUDGE));
-                                    reply.body.setText(styled(parsed.text + "\n⚠️ Not done yet: no tool ran. Asking the model to make the call…"));
+                                    renderFormattedReply(reply, parsed.text + "\n⚠️ Not done yet: no tool ran. Asking the model to make the call…");
                                     followUp = true;
                                 }
                             }
@@ -1728,6 +2213,130 @@ public final class ChatActivity extends Activity {
         });
     }
 
+    private android.graphics.drawable.GradientDrawable settingsCardBg(int fill, int stroke, int radiusDp) {
+        android.graphics.drawable.GradientDrawable d = new android.graphics.drawable.GradientDrawable();
+        d.setColor(fill);
+        d.setCornerRadius(dp(radiusDp));
+        d.setStroke(dp(1), stroke);
+        return d;
+    }
+
+    private android.widget.LinearLayout makeSettingsSection(String title) {
+        android.widget.LinearLayout card = new android.widget.LinearLayout(this);
+        card.setOrientation(android.widget.LinearLayout.VERTICAL);
+        card.setBackground(settingsCardBg(SURFACE_RAISED, BORDER, 14));
+        card.setPadding(dp(14), dp(12), dp(14), dp(14));
+        android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.bottomMargin = dp(12);
+        card.setLayoutParams(lp);
+
+        android.widget.TextView hdr = new android.widget.TextView(this);
+        hdr.setText(title.toUpperCase(java.util.Locale.ROOT));
+        hdr.setTextColor(LAVENDER);
+        hdr.setTextSize(11);
+        hdr.setTypeface(null, android.graphics.Typeface.BOLD);
+        hdr.setLetterSpacing(0.08f);
+        hdr.setPadding(0, 0, 0, dp(8));
+        card.addView(hdr);
+        return card;
+    }
+
+    private android.widget.TextView makeFieldLabel(String text, int topMarginDp) {
+        android.widget.TextView tv = new android.widget.TextView(this);
+        tv.setText(text);
+        tv.setTextColor(TEXT_SOFT);
+        tv.setTextSize(12.5f);
+        android.widget.LinearLayout.LayoutParams lp = new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+        lp.topMargin = dp(topMarginDp);
+        lp.bottomMargin = dp(5);
+        tv.setLayoutParams(lp);
+        return tv;
+    }
+
+    private void styleSettingsInput(android.widget.EditText et) {
+        et.setTextColor(android.graphics.Color.WHITE);
+        et.setHintTextColor(TEXT_DIM);
+        et.setTextSize(14);
+        et.setBackground(settingsCardBg(BG, BORDER_STRONG, 10));
+        et.setPadding(dp(12), dp(10), dp(12), dp(10));
+    }
+
+    private android.widget.Spinner makeStyledSpinner(String[] items, int selectedIdx, boolean enabled) {
+        android.widget.Spinner sp = new android.widget.Spinner(this);
+        android.widget.ArrayAdapter<String> adapter = new android.widget.ArrayAdapter<String>(
+                this, android.R.layout.simple_spinner_item, items) {
+            @Override
+            public android.view.View getView(int position, android.view.View convertView, android.view.ViewGroup parent) {
+                android.widget.TextView v = (android.widget.TextView) super.getView(position, convertView, parent);
+                v.setTextColor(enabled ? android.graphics.Color.WHITE : TEXT_DIM);
+                v.setTextSize(13.5f);
+                v.setSingleLine(false);
+                v.setPadding(dp(12), dp(10), dp(28), dp(10));
+                return v;
+            }
+            @Override
+            public android.view.View getDropDownView(int position, android.view.View convertView, android.view.ViewGroup parent) {
+                android.widget.TextView v = (android.widget.TextView) super.getDropDownView(position, convertView, parent);
+                v.setBackgroundColor(SURFACE_RAISED);
+                v.setTextColor(android.graphics.Color.WHITE);
+                v.setTextSize(13.5f);
+                v.setSingleLine(false);
+                v.setPadding(dp(14), dp(12), dp(14), dp(12));
+                return v;
+            }
+        };
+        sp.setAdapter(adapter);
+        sp.setSelection(selectedIdx);
+        sp.setEnabled(enabled);
+        sp.setBackground(settingsCardBg(BG, BORDER_STRONG, 10));
+        sp.setPopupBackgroundDrawable(settingsCardBg(SURFACE_RAISED, BORDER_STRONG, 10));
+        return sp;
+    }
+
+    private android.widget.Switch addSwitchRow(android.widget.LinearLayout parent, String title, String subtitle, boolean checked, int topMarginDp) {
+        android.widget.LinearLayout row = new android.widget.LinearLayout(this);
+        row.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        row.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        android.widget.LinearLayout.LayoutParams rlp = new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+        rlp.topMargin = dp(topMarginDp);
+        row.setLayoutParams(rlp);
+
+        android.widget.LinearLayout textCol = new android.widget.LinearLayout(this);
+        textCol.setOrientation(android.widget.LinearLayout.VERTICAL);
+        android.widget.LinearLayout.LayoutParams tlp = new android.widget.LinearLayout.LayoutParams(
+                0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.rightMargin = dp(10);
+        textCol.setLayoutParams(tlp);
+
+        android.widget.TextView titleTv = new android.widget.TextView(this);
+        titleTv.setText(title);
+        titleTv.setTextColor(android.graphics.Color.WHITE);
+        titleTv.setTextSize(14);
+        titleTv.setTypeface(null, android.graphics.Typeface.BOLD);
+        textCol.addView(titleTv);
+
+        android.widget.TextView subTv = new android.widget.TextView(this);
+        subTv.setText(subtitle);
+        subTv.setTextColor(TEXT_MUTED);
+        subTv.setTextSize(12);
+        subTv.setPadding(0, dp(2), 0, 0);
+        textCol.addView(subTv);
+
+        android.widget.Switch sw = new android.widget.Switch(this);
+        sw.setChecked(checked);
+
+        row.addView(textCol);
+        row.addView(sw);
+        parent.addView(row);
+        return sw;
+    }
+
     private void showVoiceSettings() {
         if (busy) {
             Toast.makeText(this, "Wait for generation to finish before changing settings", Toast.LENGTH_SHORT).show();
@@ -1735,71 +2344,67 @@ public final class ChatActivity extends Activity {
         }
         voice.stop();
 
-        LinearLayout fields = new LinearLayout(this);
-        fields.setOrientation(LinearLayout.VERTICAL);
-        fields.setPadding(dp(20), dp(14), dp(20), dp(10));
+        android.widget.LinearLayout root = new android.widget.LinearLayout(this);
+        root.setOrientation(android.widget.LinearLayout.VERTICAL);
+        root.setBackground(settingsCardBg(SURFACE, BORDER_STRONG, 18));
 
-        TextView info = new TextView(this);
-        info.setText("System instruction (saving starts a new chat)");
-        info.setTextColor(TEXT_SOFT);
-        info.setTextSize(13);
-        fields.addView(info);
+        // Header
+        android.widget.LinearLayout header = new android.widget.LinearLayout(this);
+        header.setOrientation(android.widget.LinearLayout.VERTICAL);
+        header.setPadding(dp(18), dp(16), dp(18), dp(12));
 
-        EditText system = new EditText(this);
-        system.setMinLines(2);
-        system.setTextColor(Color.WHITE);
-        system.setFilters(new InputFilter[]{new InputFilter.LengthFilter(2000)});
-        system.setText(getPreferences(0).getString("system_text", defaultSystemInstruction()));
-        fields.addView(system);
+        android.widget.TextView titleTv = new android.widget.TextView(this);
+        titleTv.setText("Settings");
+        titleTv.setTextColor(android.graphics.Color.WHITE);
+        titleTv.setTextSize(19);
+        titleTv.setTypeface(null, android.graphics.Typeface.BOLD);
+        header.addView(titleTv);
 
-        TextView label = new TextView(this);
-        label.setText("Voice silence before sending, seconds (0.5–5.0)");
-        label.setTextColor(TEXT_SOFT);
-        label.setTextSize(13);
-        label.setPadding(0, dp(12), 0, 0);
-        fields.addView(label);
+        android.widget.TextView subHeader = new android.widget.TextView(this);
+        subHeader.setText(MODEL_DISPLAY + " · " + ENGINE_BUILD_VERSION + " · " + detectChipsetLabel());
+        subHeader.setTextColor(TEXT_MUTED);
+        subHeader.setTextSize(12);
+        subHeader.setPadding(0, dp(2), 0, 0);
+        header.addView(subHeader);
+        root.addView(header);
 
-        EditText silence = new EditText(this);
-        silence.setTextColor(Color.WHITE);
-        silence.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
-        silence.setText(String.valueOf(getPreferences(0).getInt("voice_silence_ms", 1500) / 1000.0));
-        fields.addView(silence);
+        android.view.View topDiv = new android.view.View(this);
+        topDiv.setBackgroundColor(BORDER);
+        root.addView(topDiv, new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
 
-        android.widget.CheckBox fastBox = new android.widget.CheckBox(this);
-        fastBox.setText("Fast Mode (2-bit experts, and the prompt read on the NPU on Snapdragon phones: faster, less exact)");
-        fastBox.setTextColor(LAVENDER);
-        fastBox.setTextSize(13.5f);
-        fastBox.setChecked(getPreferences(0).getBoolean("fast_mode_q2", false));
-        fastBox.setPadding(0, dp(14), 0, dp(4));
-        fields.addView(fastBox);
+        // Scrollable content
+        android.widget.ScrollView scroll = new android.widget.ScrollView(this);
+        scroll.setFillViewport(true);
+        scroll.setVerticalScrollBarEnabled(true);
 
-        android.widget.CheckBox toolsBox = new android.widget.CheckBox(this);
-        toolsBox.setText("Tools: timer, alarm, calendar, messages, notes (you confirm each in its own app; adds about 140 tokens to the first prompt of a chat)");
-        toolsBox.setTextColor(LAVENDER);
-        toolsBox.setTextSize(13.5f);
-        toolsBox.setChecked(getPreferences(0).getBoolean(AgentTools.PREF, true));
-        toolsBox.setPadding(0, dp(8), 0, dp(4));
-        fields.addView(toolsBox);
+        android.widget.LinearLayout fields = new android.widget.LinearLayout(this);
+        fields.setOrientation(android.widget.LinearLayout.VERTICAL);
+        fields.setPadding(dp(16), dp(14), dp(16), dp(8));
 
-        TextView tokLabel = new TextView(this);
-        tokLabel.setText("Max reply tokens (1–1024)");
-        tokLabel.setTextColor(TEXT_SOFT);
-        tokLabel.setTextSize(13);
-        tokLabel.setPadding(0, dp(12), 0, 0);
-        fields.addView(tokLabel);
+        // --- Card 1: Reasoning & Performance ---
+        android.widget.LinearLayout perfCard = makeSettingsSection("Reasoning & Performance");
 
-        EditText maxTokensInput = new EditText(this);
-        maxTokensInput.setTextColor(Color.WHITE);
-        maxTokensInput.setInputType(InputType.TYPE_CLASS_NUMBER);
-        maxTokensInput.setText(String.valueOf(getPreferences(0).getInt("max_tokens", 512)));
-        fields.addView(maxTokensInput);
+        final boolean canThinkModel = modelSupportsThinking();
+        final boolean canThinkDevice = deviceSupportsThinking();
+        final long ramGb = getDeviceTotalRamGb();
+        final String autoThinkTarget = (canThinkModel && canThinkDevice) ? "low" : "off";
+        final String autoThinkReason = !canThinkModel
+                ? "model unsupported"
+                : (canThinkDevice ? (ramGb + "GB Vulkan") : (ramGb + "GB / low-ram"));
+        final String[] thinkLabels = {
+                "Auto (" + autoThinkReason + " -> " + autoThinkTarget + ")",
+                "Off (fastest, no reasoning)",
+                "Low (brief reasoning)",
+                "High (deep reasoning)"
+        };
+        final String[] thinkKeys = {"auto", "off", "low", "high"};
+        String savedThink = getPreferences(0).getString("thinking_mode", "auto");
+        int thinkIdx = "off".equals(savedThink) ? 1 : ("low".equals(savedThink) ? 2 : ("high".equals(savedThink) ? 3 : 0));
 
-        TextView presetLabel = new TextView(this);
-        presetLabel.setText("Performance preset");
-        presetLabel.setTextColor(TEXT_SOFT);
-        presetLabel.setTextSize(13);
-        presetLabel.setPadding(0, dp(12), 0, dp(4));
-        fields.addView(presetLabel);
+        perfCard.addView(makeFieldLabel("Thinking (Reasoning)", 0));
+        android.widget.Spinner thinkSpinner = makeStyledSpinner(thinkLabels, canThinkModel ? thinkIdx : 0, canThinkModel);
+        perfCard.addView(thinkSpinner);
 
         final String detectedChip = detectChipsetLabel();
         final String resolvedName = resolveEffectivePreset();
@@ -1811,40 +2416,156 @@ public final class ChatActivity extends Activity {
         final String[] presetKeys = {"auto", "balanced", "low_ram"};
         String savedPreset = getPreferences(0).getString("perf_preset", "auto");
         int curIdx = "balanced".equals(savedPreset) ? 1 : ("low_ram".equals(savedPreset) ? 2 : 0);
-        android.widget.Spinner presetSpinner = new android.widget.Spinner(this);
-        android.widget.ArrayAdapter<String> presetAdapter = new android.widget.ArrayAdapter<>(
-                this, android.R.layout.simple_spinner_dropdown_item, presetLabels);
-        presetSpinner.setAdapter(presetAdapter);
-        presetSpinner.setSelection(curIdx);
-        fields.addView(presetSpinner);
 
-        TextView verLabel = new TextView(this);
-        verLabel.setText("Build version: " + ENGINE_BUILD_VERSION);
-        verLabel.setTextColor(TEXT_SOFT);
-        verLabel.setTextSize(12);
-        verLabel.setPadding(0, dp(12), 0, 0);
-        fields.addView(verLabel);
+        perfCard.addView(makeFieldLabel("Performance preset", 12));
+        android.widget.Spinner presetSpinner = makeStyledSpinner(presetLabels, curIdx, true);
+        perfCard.addView(presetSpinner);
+
+        android.widget.Switch fastBox = addSwitchRow(
+                perfCard,
+                "Fast Mode (2-bit experts)",
+                "Faster decode; enables NPU prefill on Snapdragon phones (slightly less exact).",
+                getPreferences(0).getBoolean("fast_mode_q2", false),
+                12);
+
+        perfCard.addView(makeFieldLabel("Max reply tokens (1–1024)", 12));
+        EditText maxTokensInput = new EditText(this);
+        maxTokensInput.setInputType(InputType.TYPE_CLASS_NUMBER);
+        maxTokensInput.setText(String.valueOf(getPreferences(0).getInt("max_tokens", 512)));
+        styleSettingsInput(maxTokensInput);
+        perfCard.addView(maxTokensInput);
+
+        fields.addView(perfCard);
+
+        // --- Card 2: Assistant & Tools ---
+        android.widget.LinearLayout assistantCard = makeSettingsSection("Assistant & Tools");
+
+        android.widget.Switch toolsBox = addSwitchRow(
+                assistantCard,
+                "Device Tools",
+                "Timer, alarm, calendar, messages, notes (confirmed in each app; +140 prompt tokens).",
+                getPreferences(0).getBoolean(AgentTools.PREF, true),
+                0);
+
+        android.widget.LinearLayout sysRow = new android.widget.LinearLayout(this);
+        sysRow.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        sysRow.setGravity(android.view.Gravity.CENTER_VERTICAL);
+        android.widget.LinearLayout.LayoutParams srlp = new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT);
+        srlp.topMargin = dp(12);
+        srlp.bottomMargin = dp(5);
+        sysRow.setLayoutParams(srlp);
+
+        android.widget.TextView sysLbl = new android.widget.TextView(this);
+        sysLbl.setText("System instruction (saving starts a new chat)");
+        sysLbl.setTextColor(TEXT_SOFT);
+        sysLbl.setTextSize(12.5f);
+        sysRow.addView(sysLbl, new android.widget.LinearLayout.LayoutParams(
+                0, android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        android.widget.TextView resetSys = new android.widget.TextView(this);
+        resetSys.setText("Reset");
+        resetSys.setTextColor(HOTPINK);
+        resetSys.setTextSize(12.5f);
+        resetSys.setTypeface(null, android.graphics.Typeface.BOLD);
+        resetSys.setPadding(dp(8), dp(2), dp(2), dp(2));
+        sysRow.addView(resetSys);
+        assistantCard.addView(sysRow);
+
+        EditText system = new EditText(this);
+        system.setMinLines(3);
+        system.setMaxLines(6);
+        system.setGravity(android.view.Gravity.TOP | android.view.Gravity.START);
+        system.setFilters(new InputFilter[]{new InputFilter.LengthFilter(2000)});
+        system.setText(getPreferences(0).getString("system_text", defaultSystemInstruction()));
+        styleSettingsInput(system);
+        resetSys.setOnClickListener(v -> system.setText(defaultSystemInstruction()));
+        assistantCard.addView(system);
+
+        fields.addView(assistantCard);
+
+        // --- Card 3: Voice ---
+        android.widget.LinearLayout voiceCard = makeSettingsSection("Voice");
+        voiceCard.addView(makeFieldLabel("Silence before sending, seconds (0.5–5.0)", 0));
+        EditText silence = new EditText(this);
+        silence.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        silence.setText(String.valueOf(getPreferences(0).getInt("voice_silence_ms", 1500) / 1000.0));
+        styleSettingsInput(silence);
+        voiceCard.addView(silence);
+        fields.addView(voiceCard);
+
+        // --- Card 4: Diagnostics ---
+        android.widget.LinearLayout diagCard = makeSettingsSection("Diagnostics");
+        android.widget.TextView verLabel = new android.widget.TextView(this);
+        verLabel.setText("Build " + ENGINE_BUILD_VERSION + " · " + ramGb + "GB RAM · Thinking " + resolveEffectiveThinking());
+        verLabel.setTextColor(TEXT_MUTED);
+        verLabel.setTextSize(12.5f);
+        verLabel.setPadding(0, 0, 0, dp(10));
+        diagCard.addView(verLabel);
 
         android.widget.Button exportBtn = new android.widget.Button(this);
         exportBtn.setText("Export Chat & Benchmark (.md)");
         exportBtn.setTextColor(LAVENDER);
+        exportBtn.setTextSize(13.5f);
         exportBtn.setAllCaps(false);
-        LinearLayout.LayoutParams expLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        expLp.topMargin = dp(12);
+        exportBtn.setBackground(settingsCardBg(BG, BORDER_STRONG, 10));
         exportBtn.setOnClickListener(v -> exportMarkdownBenchmark());
-        fields.addView(exportBtn, expLp);
+        diagCard.addView(exportBtn, new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT, dp(42)));
+        fields.addView(diagCard);
 
+        scroll.addView(fields);
+        android.widget.LinearLayout.LayoutParams scrollLp = new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f);
+        root.addView(scroll, scrollLp);
 
+        // Sticky Footer
+        android.view.View botDiv = new android.view.View(this);
+        botDiv.setBackgroundColor(BORDER);
+        root.addView(botDiv, new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+
+        android.widget.LinearLayout footer = new android.widget.LinearLayout(this);
+        footer.setOrientation(android.widget.LinearLayout.HORIZONTAL);
+        footer.setGravity(android.view.Gravity.END | android.view.Gravity.CENTER_VERTICAL);
+        footer.setPadding(dp(16), dp(10), dp(16), dp(12));
+
+        android.widget.Button cancelBtn = new android.widget.Button(this);
+        cancelBtn.setText("Cancel");
+        cancelBtn.setTextColor(TEXT_SOFT);
+        cancelBtn.setTextSize(13.5f);
+        cancelBtn.setAllCaps(false);
+        cancelBtn.setBackground(settingsCardBg(SURFACE_RAISED, BORDER, 10));
+        android.widget.LinearLayout.LayoutParams clp = new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, dp(40));
+        clp.rightMargin = dp(10);
+        cancelBtn.setPadding(dp(18), 0, dp(18), 0);
+        footer.addView(cancelBtn, clp);
+
+        android.widget.Button saveBtn = new android.widget.Button(this);
+        saveBtn.setText("Save");
+        saveBtn.setTextColor(android.graphics.Color.WHITE);
+        saveBtn.setTextSize(13.5f);
+        saveBtn.setTypeface(null, android.graphics.Typeface.BOLD);
+        saveBtn.setAllCaps(false);
+        android.graphics.drawable.GradientDrawable saveBg = new android.graphics.drawable.GradientDrawable(
+                android.graphics.drawable.GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{PURPLE, DEEP_MAGENTA});
+        saveBg.setCornerRadius(dp(10));
+        saveBtn.setBackground(saveBg);
+        saveBtn.setPadding(dp(22), 0, dp(22), 0);
+        footer.addView(saveBtn, new android.widget.LinearLayout.LayoutParams(
+                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT, dp(40)));
+
+        root.addView(footer);
 
         AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Settings")
-                .setView(fields)
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Save", null)
+                .setView(root)
                 .create();
 
-        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+        cancelBtn.setOnClickListener(v -> dialog.dismiss());
+        saveBtn.setOnClickListener(v -> {
             double seconds;
             try {
                 seconds = Double.parseDouble(silence.getText().toString().replace(',', '.'));
@@ -1876,14 +2597,22 @@ public final class ChatActivity extends Activity {
                     .putBoolean(AgentTools.PREF, toolsBox.isChecked())
                     .putInt("max_tokens", maxTok)
                     .putString("perf_preset", presetKeys[presetSpinner.getSelectedItemPosition()])
+                    .putString("thinking_mode", canThinkModel ? thinkKeys[thinkSpinner.getSelectedItemPosition()] : "off")
                     .apply();
             applyEngineEnv(fastMode);
             voice.silenceMillis(ms);
             clearChat();
-            setStatus(fastMode ? "Settings saved · Fast Mode" : "Settings saved · Exact Mode", DOT_READY, false);
+            setStatus((fastMode ? "Fast Mode" : "Exact Mode") + " · Thinking: " + resolveEffectiveThinking(), DOT_READY, false);
             dialog.dismiss();
-        }));
+        });
+
         dialog.show();
+        if (dialog.getWindow() != null) {
+            dialog.getWindow().setBackgroundDrawable(new android.graphics.drawable.ColorDrawable(android.graphics.Color.TRANSPARENT));
+            int maxH = (int) (getResources().getDisplayMetrics().heightPixels * 0.86f);
+            int maxW = (int) (getResources().getDisplayMetrics().widthPixels * 0.94f);
+            dialog.getWindow().setLayout(maxW, maxH);
+        }
     }
 
     @Override
