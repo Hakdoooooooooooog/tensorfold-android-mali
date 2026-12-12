@@ -2589,19 +2589,25 @@ public final class ChatActivity extends Activity {
                 maxTokensInput.setError("Enter 1 to 1024");
                 return;
             }
+            String prevSystem = getPreferences(0).getString("system_text", "");
+            boolean prevTools = getPreferences(0).getBoolean(AgentTools.PREF, false);
+            String nextSystem = system.getText().toString();
+            boolean nextTools = toolsBox.isChecked();
             boolean fastMode = fastBox.isChecked();
             getPreferences(0).edit()
-                    .putString("system_text", system.getText().toString())
+                    .putString("system_text", nextSystem)
                     .putInt("voice_silence_ms", ms)
                     .putBoolean("fast_mode_q2", fastMode)
-                    .putBoolean(AgentTools.PREF, toolsBox.isChecked())
+                    .putBoolean(AgentTools.PREF, nextTools)
                     .putInt("max_tokens", maxTok)
                     .putString("perf_preset", presetKeys[presetSpinner.getSelectedItemPosition()])
                     .putString("thinking_mode", canThinkModel ? thinkKeys[thinkSpinner.getSelectedItemPosition()] : "off")
                     .apply();
             applyEngineEnv(fastMode);
             voice.silenceMillis(ms);
-            clearChat();
+            if (!prevSystem.equals(nextSystem) || prevTools != nextTools) {
+                clearChat();
+            }
             setStatus((fastMode ? "Fast Mode" : "Exact Mode") + " · Thinking: " + resolveEffectiveThinking(), DOT_READY, false);
             dialog.dismiss();
         });
