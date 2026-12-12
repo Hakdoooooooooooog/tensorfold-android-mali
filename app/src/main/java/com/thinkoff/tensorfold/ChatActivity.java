@@ -48,7 +48,7 @@ import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 public final class ChatActivity extends Activity {
-    private static final String ENGINE_BUILD_VERSION = "v0.4.0-mali.2";
+    private static final String ENGINE_BUILD_VERSION = "v0.4.0-mali.3";
 
     // LocalFrontier / TensorFold dark theme (matching iPhone TFTheme)
     private static final int BG = 0xFF08080C;
@@ -101,6 +101,8 @@ public final class ChatActivity extends Activity {
     private boolean stoppedByUser;
     private boolean canvasMode = false;
     private boolean modelLoadedOnce = false;
+    private boolean warmupTriggered = false;
+    private volatile boolean warmupInFlight = false;
     private String lastCanvasHtml = null;
 
     private LinearLayout splitRow;
@@ -117,6 +119,8 @@ public final class ChatActivity extends Activity {
 
     private View statusDot;
     private TextView statusText;
+    private PowerManager.WakeLock genWakeLock;
+    private final java.util.List<String> transcriptEntries = new java.util.ArrayList<>();
     private ProgressBar statusSpinner;
 
     private LinearLayout composerBox;
@@ -223,6 +227,83 @@ public final class ChatActivity extends Activity {
             } catch (Exception ignored) {}
         }
         return out.length() > 0 ? out.toString() : "n/a";
+    }
+
+
+    private void acquireGenWakeLock() {
+        try {
+            if (genWakeLock != null && genWakeLock.isHeld()) return;
+            PowerManager pm = (PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null) {
+                genWakeLock = pm.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "tensorfold:gen_wakelock");
+                genWakeLock.setReferenceCounted(false);
+                genWakeLock.acquire(15 * 60 * 1000L);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void releaseGenWakeLock() {
+        try {
+            if (genWakeLock != null && genWakeLock.isHeld()) {
+                genWakeLock.release();
+            }
+        } catch (Exception ignored) {}
+    }
+
+    @Override
+    protected void onDestroy() {
+        releaseGenWakeLock();
+        super.onDestroy();
+    }
+
+    private static String[] splitThinkAndAnswer(String raw) {
+        if (raw == null) return new String[]{"", ""};
+        StringBuilder thought = new StringBuilder();
+        StringBuilder visible = new StringBuilder();
+        int idx = 0;
+        while (idx < raw.length()) {
+            int open = raw.indexOf("<think>", idx);
+            if (open < 0) {
+                visible.append(raw.substring(idx));
+                break;
+            }
+            visible.append(raw, idx, open);
+            int afterOpen = open + "<think>".length();
+            int close = raw.indexOf("</think>", afterOpen);
+            if (close < 0) {
+                thought.append(raw.substring(afterOpen));
+                idx = raw.length();
+                break;
+            }
+            thought.append(raw, afterOpen, close);
+            idx = close + "</think>".length();
+        }
+
+        String t = thought.toString().trim();
+        String v = visible.toString().replace("<think>", "").replace("</think>", "").trim();
+
+        return new String[]{t, v};
+    }
+
+    private void exportMarkdownBenchmark() {
+        StringBuilder md = new StringBuilder();
+        md.append("# TensorFold Chat & Benchmark Log\n\n");
+        md.append("- **Build:** ").append(ENGINE_BUILD_VERSION).append("\n");
+        md.append("- **SoC:** ").append(detectChipsetLabel()).append("\n");
+        md.append("- **Preset:** ").append(resolveEffectivePreset()).append("\n");
+        md.append("- **Thermal:** ").append(readThermalSummary()).append("\n\n");
+        if (transcriptEntries.isEmpty()) {
+            md.append("_No messages recorded in this session yet._\n");
+        } else {
+            for (String entry : transcriptEntries) {
+                md.append(entry).append("\n\n");
+            }
+        }
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("text/markdown");
+        send.putExtra(Intent.EXTRA_SUBJECT, "TensorFold Benchmark Log (" + ENGINE_BUILD_VERSION + ")");
+        send.putExtra(Intent.EXTRA_TEXT, md.toString());
+        startActivity(Intent.createChooser(send, "Export Chat & Benchmark"));
     }
 
     private String detectChipsetLabel() {
@@ -536,14 +617,20 @@ public final class ChatActivity extends Activity {
         composerBox.setPadding(dp(14), dp(4), dp(6), dp(4));
 
         input = new EditText(this);
-        input.setHint("Message " + MODEL_DISPLAY + "...");
+        input.setHint("Ask " + MODEL_DISPLAY + " anything…");
         input.setTextColor(Color.WHITE);
         input.setHintTextColor(TEXT_DIM);
         input.setTextSize(15.5f);
+        input.setLineSpacing(dp(3), 1.0f);
+        input.setInputType(InputType.TYPE_CLASS_TEXT
+                | InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+                | InputType.TYPE_TEXT_FLAG_AUTO_CORRECT
+                | InputType.TYPE_TEXT_FLAG_MULTI_LINE);
+        input.setImeOptions(android.view.inputmethod.EditorInfo.IME_FLAG_NO_ENTER_ACTION);
         input.setBackground(null);
         input.setMinLines(1);
-        input.setMaxLines(5);
-        input.setPadding(0, dp(8), dp(6), dp(8));
+        input.setMaxLines(6);
+        input.setPadding(dp(2), dp(9), dp(8), dp(9));
         input.setOnFocusChangeListener((v, hasFocus) -> composerBox.setBackground(
                 rounded(SURFACE, 22, hasFocus ? 0x8CFF69B4 : BORDER, 1)));
         input.addTextChangedListener(new TextWatcher() {
@@ -788,6 +875,46 @@ public final class ChatActivity extends Activity {
         return null;
     }
 
+    private void startBackgroundModelWarmup() {
+        if (warmupTriggered || modelLoadedOnce || busy || !EngineBridge.ready()) return;
+        warmupTriggered = true;
+        final String modelPath = getExternalFilesDir(null).getAbsolutePath() + "/model";
+        final String prevMaxTok = Os.getenv("TF_VK_CHAT_MAX_TOKENS");
+        setStatus("Loading model in background…", MAGENTA, true);
+        worker.execute(() -> {
+            if (modelLoadedOnce) return;
+            acquireGenWakeLock();
+            long t0 = System.nanoTime();
+            try {
+                Os.setenv("TF_VK_CHAT_MAX_TOKENS", "1", true);
+                EngineBridge.generate(modelPath, "[{\"role\":\"user\",\"content\":\"hi\"}]", delta -> {
+                    // Let the 1-token warmup complete naturally so generateNative returns cleanly
+                });
+                EngineBridge.reset();
+                modelLoadedOnce = true;
+                double loadSec = (System.nanoTime() - t0) / 1e9;
+                long pssMb = Debug.getPss() / 1024;
+                runOnUiThread(() -> {
+                    if (!busy) {
+                        setStatus(String.format(java.util.Locale.ROOT,
+                                "Ready · Model loaded in %.1fs (%dMB)", loadSec, pssMb), DOT_READY, false);
+                    }
+                });
+            } catch (Throwable ignored) {
+                warmupTriggered = false;
+                runOnUiThread(() -> {
+                    if (!busy) setStatus("Ready · Vulkan on-device", DOT_READY, false);
+                });
+            } finally {
+                try {
+                    if (prevMaxTok != null) Os.setenv("TF_VK_CHAT_MAX_TOKENS", prevMaxTok, true);
+                    else Os.unsetenv("TF_VK_CHAT_MAX_TOKENS");
+                } catch (Exception ignored) {}
+                releaseGenWakeLock();
+            }
+        });
+    }
+
     private boolean refreshModelCheck() {
         String err = checkModelFiles();
         errorCardContainer.removeAllViews();
@@ -1003,7 +1130,14 @@ public final class ChatActivity extends Activity {
             setStatus(canDownload ? "Model not downloaded yet" : "Engine library unavailable", canDownload ? HOTPINK : DOT_ERROR, false);
             return false;
         }
-        setStatus("Ready · Vulkan on-device", DOT_READY, false);
+        if (modelLoadedOnce) {
+            setStatus("Ready · Model loaded", DOT_READY, false);
+        } else if (warmupTriggered) {
+            setStatus("Loading model in background…", MAGENTA, true);
+        } else {
+            setStatus("Loading model in background…", MAGENTA, true);
+            startBackgroundModelWarmup();
+        }
         return true;
     }
 
@@ -1073,7 +1207,13 @@ public final class ChatActivity extends Activity {
             try {
                 Os.unsetenv("TF_VK_CHAT_MAX_TOKENS");
             } catch (Exception ignored) {}
-            setStatus("Ready · Vulkan on-device", DOT_READY, false);
+            if (modelLoadedOnce) {
+                setStatus("Ready · Model loaded", DOT_READY, false);
+            } else if (warmupTriggered) {
+                setStatus("Loading model in background…", MAGENTA, true);
+            } else {
+                setStatus("Ready · Vulkan on-device", DOT_READY, false);
+            }
         }
     }
 
@@ -1126,7 +1266,15 @@ public final class ChatActivity extends Activity {
 
     /** Reply text with code blocks coloured by syntax, `inline code` and **bold**; see RichText. */
     private CharSequence styled(String text) {
-        RichText r = RichText.parse(text);
+        return styled(text, false);
+    }
+
+    private CharSequence styled(String text, boolean finalize) {
+        String srcText = text == null ? "" : text;
+        if (finalize) {
+            srcText = srcText.replaceAll("(?m)^#{1,6}\\s+", "");
+        }
+        RichText r = RichText.parse(srcText);
         android.text.SpannableStringBuilder sb = new android.text.SpannableStringBuilder(r.text);
         int flags = android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE;
         for (RichText.Run run : r.runs) {
@@ -1173,11 +1321,19 @@ public final class ChatActivity extends Activity {
     }
 
     private static final class AssistantBubble {
+        final TextView thoughtToggle;
+        final TextView thoughtBody;
         final TextView body;
         final TextView metrics;
         final ProgressBar spinner;
+        long thinkStartNano = 0;
+        long thinkEndNano = 0;
+        boolean userToggledThought = false;
+        boolean autoCollapsedOnce = false;
 
-        AssistantBubble(TextView body, TextView metrics, ProgressBar spinner) {
+        AssistantBubble(TextView thoughtToggle, TextView thoughtBody, TextView body, TextView metrics, ProgressBar spinner) {
+            this.thoughtToggle = thoughtToggle;
+            this.thoughtBody = thoughtBody;
             this.body = body;
             this.metrics = metrics;
             this.spinner = spinner;
@@ -1222,6 +1378,32 @@ public final class ChatActivity extends Activity {
 
         card.addView(header);
 
+        final TextView thoughtBody = new TextView(this);
+        thoughtBody.setTextSize(12.5f);
+        thoughtBody.setLineSpacing(dp(2), 1.0f);
+        thoughtBody.setTextColor(TEXT_MUTED);
+        thoughtBody.setBackground(rounded(0xFF141122, 10, BORDER, 1));
+        thoughtBody.setPadding(dp(10), dp(8), dp(10), dp(8));
+        thoughtBody.setTextIsSelectable(true);
+        thoughtBody.setVisibility(View.GONE);
+        LinearLayout.LayoutParams thoughtBodyLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        thoughtBodyLp.topMargin = dp(4);
+
+        final TextView thoughtToggle = new TextView(this);
+        thoughtToggle.setText("▸ Thought");
+        thoughtToggle.setTextSize(12f);
+        thoughtToggle.setTypeface(null, Typeface.BOLD);
+        thoughtToggle.setTextColor(LAVENDER);
+        thoughtToggle.setBackground(rounded(0xFF1B1630, 12, BORDER, 1));
+        thoughtToggle.setPadding(dp(10), dp(5), dp(10), dp(5));
+        thoughtToggle.setVisibility(View.GONE);
+        LinearLayout.LayoutParams thoughtToggleLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        thoughtToggleLp.topMargin = dp(8);
+        card.addView(thoughtToggle, thoughtToggleLp);
+        card.addView(thoughtBody, thoughtBodyLp);
+
         // Body
         TextView body = new TextView(this);
         body.setText(modelLoadedOnce ? "Thinking…" : "Loading model & thinking…");
@@ -1256,7 +1438,15 @@ public final class ChatActivity extends Activity {
         messages.addView(row, rowLp);
         scrollToBottom(true);
 
-        return new AssistantBubble(body, metrics, spinner);
+        final AssistantBubble bubble = new AssistantBubble(thoughtToggle, thoughtBody, body, metrics, spinner);
+        thoughtToggle.setOnClickListener(v -> {
+            bubble.userToggledThought = true;
+            boolean open = thoughtBody.getVisibility() == View.VISIBLE;
+            thoughtBody.setVisibility(open ? View.GONE : View.VISIBLE);
+            String cur = thoughtToggle.getText().toString();
+            thoughtToggle.setText(open ? cur.replaceFirst("^[▸▾]", "▸") : cur.replaceFirst("^[▸▾]", "▾"));
+        });
+        return bubble;
     }
 
     private void loadCanvasHtml(String html) {
@@ -1297,6 +1487,7 @@ public final class ChatActivity extends Activity {
         voice.stop();
         epoch++;
         history = new JSONArray();
+        transcriptEntries.clear();
         messages.removeAllViews();
         welcomeContainer.setVisibility(View.VISIBLE);
         EngineBridge.reset();
@@ -1355,6 +1546,8 @@ public final class ChatActivity extends Activity {
         stoppedByUser = false;
         genStartNano = System.nanoTime();
         firstTokenNano = 0;
+        acquireGenWakeLock();
+        acquireGenWakeLock();
 
         voice.generationStarted();
         updateActionButton();
@@ -1385,8 +1578,32 @@ public final class ChatActivity extends Activity {
                     String text = new String(delta, StandardCharsets.UTF_8);
                     answer.setLength(0);
                     answer.append(text);
-                    String shown = tools ? AgentTools.visible(text) : text;
-                    reply.body.setText(shown.isEmpty() && tools ? "…" : styled(shown));
+                    String baseVis = tools ? AgentTools.visible(text) : text;
+                    String[] parts = splitThinkAndAnswer(baseVis);
+                    boolean hasThought = !parts[0].isEmpty();
+                    boolean hasAnswer = !parts[1].isEmpty();
+                    if (hasThought) {
+                        if (reply.thinkStartNano == 0) reply.thinkStartNano = nowNano;
+                        if (!hasAnswer) reply.thinkEndNano = nowNano;
+                        else if (reply.thinkEndNano == 0) reply.thinkEndNano = nowNano;
+                        double thinkSec = Math.max(0.1, (reply.thinkEndNano - reply.thinkStartNano) / 1e9);
+                        reply.thoughtToggle.setVisibility(View.VISIBLE);
+                        reply.thoughtBody.setText(parts[0]);
+                        if (!hasAnswer) {
+                            if (!reply.userToggledThought) reply.thoughtBody.setVisibility(View.VISIBLE);
+                            reply.thoughtToggle.setText(String.format(java.util.Locale.ROOT, "▾ Thinking… %.1fs", thinkSec));
+                        } else {
+                            if (!reply.userToggledThought && !reply.autoCollapsedOnce) {
+                                reply.thoughtBody.setVisibility(View.GONE);
+                                reply.autoCollapsedOnce = true;
+                            }
+                            boolean isOpen = reply.thoughtBody.getVisibility() == View.VISIBLE;
+                            reply.thoughtToggle.setText(String.format(java.util.Locale.ROOT,
+                                    "%s Thought for %.1fs", isOpen ? "▾" : "▸", thinkSec));
+                        }
+                    }
+                    String shown = parts[1];
+                    reply.body.setText(shown.isEmpty() ? (hasThought ? "Thinking…" : "…") : styled(shown));
                     voice.generationText(shown);
 
                     double secs = (System.nanoTime() - firstTokenNano) / 1e9;
@@ -1412,6 +1629,8 @@ public final class ChatActivity extends Activity {
                     setStatus("Engine error: " + e.getMessage(), DOT_ERROR, false);
                 });
             } finally {
+                releaseGenWakeLock();
+                releaseGenWakeLock();
                 runOnUiThread(() -> {
                     uiHandler.removeCallbacks(elapsedTicker);
                     reply.spinner.setVisibility(View.GONE);
@@ -1423,10 +1642,28 @@ public final class ChatActivity extends Activity {
                         double decodeTps = decodeSec > 0.05 && count[0] > 1
                                 ? (count[0] - 1) / decodeSec : 0.0;
                         String stageLabel = wasLoadedBeforeTurn ? "Prefill" : "Load+Prefill";
-                        reply.metrics.setText(String.format(java.util.Locale.ROOT,
+                        String metricLine = String.format(java.util.Locale.ROOT,
                                 "%s %.1fs · Decode %.2f tok/s · %d tok · %s · %dMB",
-                                stageLabel, prefillSec, decodeTps, count[0], resolveEffectivePreset(), Debug.getPss() / 1024));
+                                stageLabel, prefillSec, decodeTps, count[0], resolveEffectivePreset(), Debug.getPss() / 1024);
+                        reply.metrics.setText(metricLine);
                         reply.metrics.setVisibility(View.VISIBLE);
+                        String[] finalParts = splitThinkAndAnswer(answer.toString());
+                        if (!finalParts[0].isEmpty()) {
+                            if (reply.thinkStartNano == 0) reply.thinkStartNano = genStartNano;
+                            if (reply.thinkEndNano == 0) reply.thinkEndNano = lastTokenNano[0] > 0 ? lastTokenNano[0] : System.nanoTime();
+                            double thinkSec = Math.max(0.1, (reply.thinkEndNano - reply.thinkStartNano) / 1e9);
+                            reply.thoughtToggle.setVisibility(View.VISIBLE);
+                            reply.thoughtBody.setText(finalParts[0]);
+                            if (!reply.userToggledThought) reply.thoughtBody.setVisibility(View.GONE);
+                            boolean isOpen = reply.thoughtBody.getVisibility() == View.VISIBLE;
+                            reply.thoughtToggle.setText(String.format(java.util.Locale.ROOT,
+                                    "%s Thought for %.1fs", isOpen ? "▾" : "▸", thinkSec));
+                        }
+                        String finalAnswer = finalParts[1].isEmpty() ? finalParts[0] : finalParts[1];
+                        if (!finalAnswer.isEmpty()) {
+                            reply.body.setText(styled(finalAnswer, true));
+                        }
+                        transcriptEntries.add("## Assistant\n" + finalAnswer + "\n\n_" + metricLine + "_");
                     }
 
                     String spoken = answer.toString();
@@ -1588,6 +1825,18 @@ public final class ChatActivity extends Activity {
         verLabel.setPadding(0, dp(12), 0, 0);
         fields.addView(verLabel);
 
+        android.widget.Button exportBtn = new android.widget.Button(this);
+        exportBtn.setText("Export Chat & Benchmark (.md)");
+        exportBtn.setTextColor(LAVENDER);
+        exportBtn.setAllCaps(false);
+        LinearLayout.LayoutParams expLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        expLp.topMargin = dp(12);
+        exportBtn.setOnClickListener(v -> exportMarkdownBenchmark());
+        fields.addView(exportBtn, expLp);
+
+
+
         AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
                 .setTitle("Settings")
                 .setView(fields)
@@ -1656,16 +1905,5 @@ public final class ChatActivity extends Activity {
         if (code == SpeechLoop.MICROPHONE_REQUEST) {
             voice.permissionResult(results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
         }
-    }
-
-    @Override
-    public void onDestroy() {
-        uiHandler.removeCallbacks(elapsedTicker);
-        // The download belongs to DownloadService and keeps going; only drop this screen's listener.
-        DownloadService.ui = null;
-        voice.destroy();
-        EngineBridge.stop();
-        worker.shutdown();
-        super.onDestroy();
     }
 }
